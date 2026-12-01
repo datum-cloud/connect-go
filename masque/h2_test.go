@@ -1,0 +1,168 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package masque
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net/netip"
+	"testing"
+	"time"
+
+	"golang.org/x/net/icmp"
+	"golang.org/x/net/ipv6"
+)
+
+var (
+	testSrc = netip.MustParseAddr("fd00:0:1::1")
+	testDst = netip.MustParseAddr("fd20:0:ff::1")
+)
+
+// ipv6Packet is an IPv6 packet of size bytes from testSrc to testDst with
+// the given hop limit and no next header.
+func ipv6Packet(size int, hopLimit byte) []byte {
+	b := make([]byte, size)
+	b[0] = 6 << 4
+	binary.BigEndian.PutUint16(b[4:6], uint16(size-ipv6HeaderLen))
+	b[6] = 59 // no next header
+	b[7] = hopLimit
+	src, dst := testSrc.As16(), testDst.As16()
+	copy(b[8:24], src[:])
+	copy(b[24:40], dst[:])
+	for i := ipv6HeaderLen; i < size; i++ {
+		b[i] = byte(i)
+	}
+	return b
+}
+
+// testH2Session is an h2Session on a stream to a peer that hands each DATA
+// payload to the returned channel.
+func testH2Session(t *testing.T) (*h2Session, <-chan []byte) {
+	t.Helper()
+	stream, peer := openTestStream(t, t.Context(), testTiming)
+	data := make(chan []byte, 16)
+	go peer.serve(false, data)
+	return &h2Session{stream: stream, done: make(chan struct{})}, data
+}
+
+// sentPacket waits for the next DATAGRAM capsule the peer receives and
+// returns its packet.
+func sentPacket(t *testing.T, data <-chan []byte) []byte {
+	t.Helper()
+	select {
+	case v := <-data:
+		cr := newCapsuleReader(bytes.NewReader(v))
+		typ, payload, err := cr.next()
+		if err != nil || typ != capsuleDatagram {
+			t.Fatalf("capsule type %d, err %v", typ, err)
+		}
+		id, pkt, err := parseDatagram(payload)
+		if err != nil || id != 0 {
+			t.Fatalf("datagram context %d, err %v", id, err)
+		}
+		return pkt
+	case <-time.After(3 * time.Second):
+		t.Fatal("the peer got no packet")
+		return nil
+	}
+}
+
+func TestH2WritePacketDecrementsHopLimit(t *testing.T) {
+	s, data := testH2Session(t)
+
+	if icmp, err := s.WritePacket(ipv6Packet(100, 1)); icmp != nil || err != nil {
+		t.Fatalf("hop limit 1: icmp %x, err %v; want it dropped", icmp, err)
+	}
+	pkt := ipv6Packet(100, 64)
+	if icmp, err := s.WritePacket(pkt); icmp != nil || err != nil {
+		t.Fatalf("WritePacket: icmp %x, err %v", icmp, err)
+	}
+	got := sentPacket(t, data) // the first packet sent, so hop limit 1 wasn't
+	if got[7] != 63 {
+		t.Errorf("sent hop limit %d, want 63", got[7])
+	}
+	if pkt[7] != 64 {
+		t.Errorf("the caller's hop limit changed to %d", pkt[7])
+	}
+	want := bytes.Clone(pkt)
+	want[7] = 63
+	if !bytes.Equal(got, want) {
+		t.Error("the sent packet differs beyond its hop limit")
+	}
+}
+
+func TestH2WritePacketTooBig(t *testing.T) {
+	s, data := testH2Session(t)
+
+	pkt := ipv6Packet(maxH2Packet+100, 64)
+	orig := bytes.Clone(pkt)
+	reply, err := s.WritePacket(pkt)
+	if err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	if !bytes.Equal(pkt, orig) {
+		t.Error("WritePacket changed the caller's packet")
+	}
+	if len(reply) != InnerMTU {
+		t.Fatalf("ICMPv6 reply is %d bytes, want %d", len(reply), InnerMTU)
+	}
+	if reply[0]>>4 != 6 || reply[6] != 58 || int(binary.BigEndian.Uint16(reply[4:6])) != len(reply)-ipv6HeaderLen {
+		t.Errorf("bad IPv6 header % x", reply[:8])
+	}
+	from, _ := netip.AddrFromSlice(reply[8:24])
+	to, _ := netip.AddrFromSlice(reply[24:40])
+	if from != testDst || to != testSrc {
+		t.Errorf("reply %s -> %s, want %s -> %s", from, to, testDst, testSrc)
+	}
+	msg, err := icmp.ParseMessage(58, reply[ipv6HeaderLen:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptb, ok := msg.Body.(*icmp.PacketTooBig)
+	if msg.Type != ipv6.ICMPTypePacketTooBig || !ok {
+		t.Fatalf("ICMPv6 type %v, want Packet Too Big", msg.Type)
+	}
+	if ptb.MTU != InnerMTU {
+		t.Errorf("MTU = %d, want %d", ptb.MTU, InnerMTU)
+	}
+	if !bytes.Equal(ptb.Data, orig[:InnerMTU-ipv6HeaderLen-8]) {
+		t.Errorf("quoted %d bytes, want the packet's first %d", len(ptb.Data), InnerMTU-ipv6HeaderLen-8)
+	}
+	if !validICMPv6Checksum(reply) {
+		t.Error("bad ICMPv6 checksum")
+	}
+
+	// Nothing went to the provider; the next packet is the first it sees.
+	if _, err := s.WritePacket(ipv6Packet(80, 64)); err != nil {
+		t.Fatal(err)
+	}
+	if got := sentPacket(t, data); len(got) != 80 {
+		t.Errorf("the provider got a %d-byte packet, want 80", len(got))
+	}
+}
+
+// validICMPv6Checksum checks the ICMPv6 checksum of the IPv6 packet b.
+func validICMPv6Checksum(b []byte) bool {
+	body := b[ipv6HeaderLen:]
+	var sum uint32
+	add := func(p []byte) {
+		for i := 0; i+1 < len(p); i += 2 {
+			sum += uint32(binary.BigEndian.Uint16(p[i:]))
+		}
+		if len(p)%2 == 1 {
+			sum += uint32(p[len(p)-1]) << 8
+		}
+	}
+	add(b[8:40])
+	var tail [8]byte
+	binary.BigEndian.PutUint32(tail[:4], uint32(len(body)))
+	tail[7] = 58
+	add(tail[:])
+	add(body)
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	return sum == 0xffff
+}

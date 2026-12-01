@@ -1,0 +1,68 @@
+# Secrets and local configuration. Never commit credentials.
+.env
+.env.*
+!.env.example
+grant*.json
+*.grant.json
+*.crt
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+credentials/
+secrets/
+
+# Build output. This module is a library; examples build to here locally.
+/bin/
+/dist/
+/build/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.a
+/examples/tunnel/tunnel
+/examples/probe/probe
+
+# Test and coverage artifacts
+*.test
+*.out
+coverage.*
+!coverage.go
+*.prof
+*.pprof
+*.trace
+go.work
+go.work.sum
+
+# Tooling caches
+/.task/
+/.cache/
+/vendor/
+.golangci-cache/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.code-workspace
+*.swp
+*.swo
+*~
+\#*\#
+.\#*
+
+# Operating systems
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Agent and scratch files
+.claude/settings.local.json
+/tmp/
+*.log

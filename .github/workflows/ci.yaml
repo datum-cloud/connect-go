@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main, devel]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TASK_VERSION: '3.53.1'
+
+jobs:
+  ci:
+    name: Lint, test and cross-compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - uses: arduino/setup-task@v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The same check as a local `task ci`: gofmt, vet and compile for
+      # linux, darwin and windows, then the unit, end-to-end and example
+      # tests with -race, which write coverage.out.
+      - name: Run checks
+        run: task ci
+
+      # Create and configure real TUN interfaces as root: tun.Create and
+      # tun.FromFD, and netconfig.Apply reconciling a link through a
+      # reconnect. The runner has passwordless sudo.
+      - name: Run privileged tests
+        run: task test:privileged
+
+      - name: Report coverage
+        run: |
+          total=$(go tool cover -func=coverage.out | tail -1 | awk '{print $NF}')
+          {
+            echo "### Test coverage of the library packages: ${total}"
+            echo
+            echo "Per function, lowest first:"
+            echo '```'
+            go tool cover -func=coverage.out | head -n -1 | sort -k3 -n | head -25
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 14
+
+  test-macos:
+    # macOS is a v1 target. task ci only cross-compiles for it, so run the
+    # tests on a Mac too.
+    name: Test on macOS
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # The end-to-end tests run an in-process provider over HTTP/3 and
+      # HTTP/2 on localhost, so they cover the transports on macOS too.
+      - name: Test
+        run: go test -race ./...
+
+      - uses: arduino/setup-task@v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # tun.Create opens a utun interface as root; netconfig.Apply must
+      # refuse it with errors.ErrUnsupported.
+      - name: Run privileged tests
+        run: task test:privileged

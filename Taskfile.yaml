@@ -1,0 +1,134 @@
+version: '3'
+
+# The example:* tasks read their settings from the environment or from .env
+# (copy .env.example).
+dotenv: ['.env']
+
+# go.mod requires Go 1.27.4. "auto" lets an older installed Go fetch that
+# toolchain instead of failing, including where the distribution's Go
+# defaults to GOTOOLCHAIN=local (Fedora does). Set GOTOOLCHAIN to override.
+env:
+  GOTOOLCHAIN: '{{.GOTOOLCHAIN | default "auto"}}'
+
+vars:
+  # Platforms the packages must build and vet on. The SDK's design targets
+  # Linux and macOS for v1; Windows keeps the core portable.
+  PLATFORMS: linux darwin windows
+
+tasks:
+  default:
+    silent: true
+    cmds:
+      - task --list
+
+  ##
+  ## Development
+  ##
+  fmt:
+    desc: Format code
+    cmds:
+      - gofmt -w .
+
+  fmt:check:
+    desc: Fail when any Go file is not gofmt-formatted
+    cmds:
+      - |
+        unformatted=$(gofmt -l .)
+        if [ -n "$unformatted" ]; then
+          echo "not gofmt-formatted:"; echo "$unformatted"; exit 1
+        fi
+
+  vet:
+    desc: Vet code for every platform in PLATFORMS
+    cmds:
+      - for: { var: PLATFORMS }
+        cmd: GOOS={{.ITEM}} go vet ./...
+
+  build:cross:
+    desc: >-
+      Check that every package, the examples included, compiles for every
+      platform in PLATFORMS. Writes no binaries.
+    cmds:
+      - for: { var: PLATFORMS }
+        cmd: GOOS={{.ITEM}} go build ./...
+
+  lint:
+    desc: Check formatting and vet
+    deps: [fmt:check, vet]
+
+  test:
+    desc: >-
+      Run the unit, end-to-end and example tests with the race detector, and
+      write the library's coverage to coverage.out
+    vars:
+      # The library packages, so a test in one package counts toward
+      # another's coverage. The example programs aren't part of the SDK.
+      COVERPKG:
+        sh: go list ./... | grep -v /examples | paste -sd, -
+    cmds:
+      - go test -race -covermode=atomic -coverpkg={{.COVERPKG}} -coverprofile=coverage.out ./...
+
+  test:privileged:
+    desc: >-
+      Run the tun and netconfig tests that create and configure temporary
+      TUN interfaces, as root through sudo, on Linux or macOS. CI runs it;
+      task test skips these tests.
+    cmds:
+      # Compile as the user and run only the test binaries as root, so the
+      # Go caches never end up owned by root. env sets the opt-in variable
+      # whatever sudo's environment policy, and -v shows that the tests ran
+      # rather than skipped.
+      - go test -exec 'sudo env CONNECT_PRIVILEGED_TESTS=1' -race -count=1 -v ./tun ./netconfig
+
+  coverage:
+    desc: Show coverage per function and in total, from the last task test
+    cmds:
+      - go tool cover -func=coverage.out
+
+  tidy:
+    desc: Tidy go.mod and go.sum
+    cmds:
+      - go mod tidy
+
+  vuln:
+    desc: Fail when the code reaches a known vulnerability in Go or a dependency
+    cmds:
+      - go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  ci:
+    desc: Lint, test, cross-compile and scan for known vulnerabilities
+    cmds:
+      - task: lint
+      - task: test
+      - task: build:cross
+      - task: vuln
+
+  ##
+  ## Examples, run against a provider configured in .env
+  ##
+  example:probe:
+    desc: >-
+      Ping a gVPC address through one MASQUE session, without a TUN or
+      privileges (MASQUE_PROBE_TO, or pass -to after --)
+    env: &example-env
+      # Older .env files name the grant and CA files GRANT_FILE and CA_FILE.
+      MASQUE_CREDENTIAL_FILE: '{{.MASQUE_CREDENTIAL_FILE | default .GRANT_FILE}}'
+      MASQUE_CA_FILE: '{{.MASQUE_CA_FILE | default .CA_FILE}}'
+    preconditions: &example-preconditions
+      - sh: test -n "$MASQUE_AUTHORITY"
+        msg: Set MASQUE_AUTHORITY, in the environment or .env
+    cmds:
+      - go run ./examples/probe {{.CLI_ARGS}}
+
+  example:tunnel:
+    desc: >-
+      Join the gVPC through a TUN interface (Linux, asks for sudo). Anything
+      after -- runs once the tunnel is up, e.g.
+      task example:tunnel -- curl -sS http://[fd20::1]/
+    env: *example-env
+    preconditions: *example-preconditions
+    interactive: true
+    cmds:
+      # Compile as the user and run only the program as root, so the Go
+      # caches never end up owned by root.
+      - go run -exec 'sudo -E' ./examples/tunnel {{if .CLI_ARGS}}-- {{.CLI_ARGS}}{{end}}

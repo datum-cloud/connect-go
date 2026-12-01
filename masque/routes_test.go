@@ -1,0 +1,82 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package masque
+
+import (
+	"net/netip"
+	"reflect"
+	"testing"
+)
+
+func TestRangesToPrefixes(t *testing.T) {
+	a := netip.MustParseAddr
+	p := netip.MustParsePrefix
+	tests := []struct {
+		name   string
+		ranges []ipRange
+		want   []netip.Prefix
+	}{
+		{"one aligned /64",
+			[]ipRange{{start: a("fd00:0:1::"), end: a("fd00:0:1::ffff:ffff:ffff:ffff")}},
+			[]netip.Prefix{p("fd00:0:1::/64")}},
+		{"single address",
+			[]ipRange{{start: a("2001:db8::1"), end: a("2001:db8::1")}},
+			[]netip.Prefix{p("2001:db8::1/128")}},
+		{"unaligned range splits",
+			[]ipRange{{start: a("2001:db8::1"), end: a("2001:db8::6")}},
+			[]netip.Prefix{p("2001:db8::1/128"), p("2001:db8::2/127"), p("2001:db8::4/127"), p("2001:db8::6/128")}},
+		{"everything",
+			[]ipRange{{start: a("::"), end: a("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")}},
+			[]netip.Prefix{p("::/0")}},
+		{"IPv4 and reversed ranges are skipped",
+			[]ipRange{{start: a("192.0.2.0"), end: a("192.0.2.255")}, {start: a("2001:db8::9"), end: a("2001:db8::1")}},
+			nil},
+		{"contained prefix is dropped",
+			[]ipRange{
+				{start: a("2001:db8::"), end: a("2001:db8::ffff:ffff:ffff:ffff")},
+				{start: a("2001:db8::10"), end: a("2001:db8::1f")},
+			},
+			[]netip.Prefix{p("2001:db8::/64")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := rangesToPrefixes(tt.ranges); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSourcedFrom(t *testing.T) {
+	prefix := netip.MustParsePrefix("fd00:0:1:0:ff00:2::/96")
+	packet := func(src string) []byte {
+		p := make([]byte, 40)
+		p[0] = 6 << 4
+		copy(p[8:24], netip.MustParseAddr(src).AsSlice())
+		return p
+	}
+	if !sourcedFrom(packet("fd00:0:1:0:ff00:2:0:1"), prefix) {
+		t.Error("a packet from the connector's address was dropped")
+	}
+	if sourcedFrom(packet("fe80::1"), prefix) {
+		t.Error("a link-local packet was forwarded")
+	}
+	if sourcedFrom([]byte{0x45, 0, 0, 20}, prefix) {
+		t.Error("an IPv4 packet was forwarded")
+	}
+}
+
+func TestNetworkFrom(t *testing.T) {
+	nw, err := networkFrom(netip.MustParsePrefix("fd00:0:1:0:ff00:1::/96"), nil, InnerMTU)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nw.Address != netip.MustParseAddr("fd00:0:1:0:ff00:1::1") {
+		t.Errorf("address = %s, want the first after the prefix", nw.Address)
+	}
+	if _, err := networkFrom(netip.MustParsePrefix("192.0.2.0/24"), nil, InnerMTU); err == nil {
+		t.Error("an IPv4 assignment was accepted")
+	}
+}

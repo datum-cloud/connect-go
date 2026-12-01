@@ -1,0 +1,474 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package connect
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// State is where a Client is in its session lifecycle. The states are the
+// same for every driver.
+type State string
+
+// Client states. Revoked and Replaced are terminal; the others are part of
+// the reconnect loop.
+const (
+	StateConnecting State = "connecting"
+	StateUp         State = "up"       // forwarding on the preferred path
+	StateFallback   State = "fallback" // forwarding on a fallback path
+	StateDown       State = "down"     // reconnecting after backoff
+	StateRevoked    State = "revoked"  // the credential stays refused
+	StateReplaced   State = "replaced" // another session took over
+)
+
+// Event reports a state change. Network and Path are set when State is Up
+// or Fallback; Err is set when State is Down, Revoked or Replaced.
+type Event struct {
+	State   State
+	Network Network
+	Path    Path
+	Err     error
+}
+
+// Stats counts what a Client has forwarded.
+type Stats struct {
+	PacketsOut, PacketsIn uint64
+	BytesOut, BytesIn     uint64
+	// Reconnects counts tunnels that came up and later went down.
+	Reconnects uint64
+	// Dropped counts device packets a driver did not send.
+	Dropped uint64
+	// Path is the path of the current or last tunnel.
+	Path Path
+}
+
+// Backoff is an exponential reconnect backoff.
+type Backoff struct {
+	Initial time.Duration
+	Max     time.Duration
+}
+
+// DefaultBackoff waits 1 s after the first failure, doubling up to 30 s.
+var DefaultBackoff = Backoff{Initial: time.Second, Max: 30 * time.Second}
+
+// stableAfter is how long a tunnel must stay up, from its first Up, for
+// the backoff to start over from Initial. It is a variable so tests can
+// shorten it; New copies it into the Client.
+var stableAfter = time.Minute
+
+// eventBuffer is how many events Events holds for a slow reader.
+const eventBuffer = 16
+
+// Config describes a Client.
+type Config struct {
+	// Driver runs the tunnel, such as a masque.Driver.
+	Driver Driver
+	// Credential supplies the driver's credential for every attempt.
+	Credential CredentialSource
+	// Backoff bounds the wait between attempts. Zero values take
+	// DefaultBackoff's.
+	Backoff Backoff
+	// Logger receives the client's and the driver's logs. Nil means
+	// slog.Default.
+	Logger *slog.Logger
+}
+
+// Client keeps one tunnel up through its Driver.
+type Client struct {
+	cfg         Config
+	log         *slog.Logger
+	stableAfter time.Duration
+
+	// emu serializes sends on events with the state they report, so the
+	// newest event is always the last one buffered and state matches it.
+	emu     sync.Mutex
+	events  chan Event
+	state   State
+	network Network
+
+	// changed carries a NetworkChanged call to Run.
+	changed chan struct{}
+
+	packetsOut, packetsIn atomic.Uint64
+	bytesOut, bytesIn     atomic.Uint64
+	reconnects            atomic.Uint64
+	dropped               atomic.Uint64
+
+	pmu  sync.Mutex
+	path Path
+}
+
+// New validates cfg and returns a Client.
+func New(cfg Config) (*Client, error) {
+	if cfg.Driver == nil {
+		return nil, errors.New("connect: Driver is required")
+	}
+	if cfg.Credential == nil {
+		return nil, errors.New("connect: Credential is required")
+	}
+	if cfg.Backoff.Initial <= 0 {
+		cfg.Backoff.Initial = DefaultBackoff.Initial
+	}
+	if cfg.Backoff.Max <= 0 {
+		cfg.Backoff.Max = DefaultBackoff.Max
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	return &Client{
+		cfg:         cfg,
+		log:         cfg.Logger,
+		stableAfter: stableAfter,
+		events:      make(chan Event, eventBuffer),
+		state:       StateDown,
+		changed:     make(chan struct{}, 1),
+	}, nil
+}
+
+// Events delivers state changes in order. It is never closed; stop reading
+// after Run returns.
+//
+// The channel holds the 16 most recent events. When a reader falls behind
+// and the buffer is full, the oldest buffered event is discarded to make
+// room, so a reader may miss intermediate states but always receives the
+// newest one, such as the Up that follows a burst of failed attempts. A
+// reader that needs the current state rather than the history can call
+// [Client.State] and [Client.Network] at any time.
+func (c *Client) Events() <-chan Event { return c.events }
+
+// State returns the state of the most recent event. Before Run starts, and
+// after it returns nil, it is [StateDown]. It is safe for concurrent use.
+func (c *Client) State() State {
+	c.emu.Lock()
+	defer c.emu.Unlock()
+	return c.state
+}
+
+// Network returns the network of the current tunnel and true while the
+// state is [StateUp] or [StateFallback], and false otherwise. It is the
+// Network of the most recent Up or Fallback event, so a consumer that
+// missed that event can still apply it. It is safe for concurrent use.
+func (c *Client) Network() (Network, bool) {
+	c.emu.Lock()
+	defer c.emu.Unlock()
+	if c.state != StateUp && c.state != StateFallback {
+		return Network{}, false
+	}
+	nw := c.network
+	nw.Routes = slices.Clone(nw.Routes)
+	return nw, true
+}
+
+// NetworkChanged tells the Client that the host's network changed, for
+// example from Wi-Fi to cellular, so the current tunnel may be on a dead
+// path. If a tunnel is running or being set up, the Client ends it,
+// reports [StateDown] with an error wrapping [ErrNetworkChanged], and
+// reconnects at once. If the Client is waiting out a backoff, it stops
+// waiting and reconnects at once. Either way the backoff starts over from
+// Backoff.Initial. Run does not return because of it.
+//
+// It never blocks, may be called from any goroutine at any time, and does
+// nothing when Run is not running a driver or waiting to retry. Calls that
+// arrive before Run handles the first are merged into one.
+func (c *Client) NetworkChanged() {
+	select {
+	case c.changed <- struct{}{}:
+	default: // one is already pending
+	}
+}
+
+// Stats returns the forwarding counters.
+func (c *Client) Stats() Stats {
+	c.pmu.Lock()
+	path := c.path
+	c.pmu.Unlock()
+	return Stats{
+		PacketsOut: c.packetsOut.Load(), PacketsIn: c.packetsIn.Load(),
+		BytesOut: c.bytesOut.Load(), BytesIn: c.bytesIn.Load(),
+		Reconnects: c.reconnects.Load(), Dropped: c.dropped.Load(),
+		Path: path,
+	}
+}
+
+// emit records ev as the current state and delivers it. When the buffer
+// is full it discards the oldest buffered event, so the newest one is
+// never lost and the sender never blocks.
+func (c *Client) emit(ev Event) {
+	c.emu.Lock()
+	defer c.emu.Unlock()
+	c.setStateLocked(ev.State, ev.Network)
+	for {
+		select {
+		case c.events <- ev:
+			return
+		default:
+		}
+		// Only emit sends, under emu, so after this receive (or a
+		// reader's) there is room for ev.
+		select {
+		case <-c.events:
+		default:
+		}
+	}
+}
+
+// setIdle records that Run stopped without an event: state goes back to
+// Down and Network reports nothing.
+func (c *Client) setIdle() {
+	c.emu.Lock()
+	defer c.emu.Unlock()
+	if c.state != StateRevoked && c.state != StateReplaced {
+		c.setStateLocked(StateDown, Network{})
+	}
+}
+
+func (c *Client) setStateLocked(s State, nw Network) {
+	c.state = s
+	if s == StateUp || s == StateFallback {
+		c.network = nw
+	} else {
+		c.network = Network{}
+	}
+}
+
+// credential asks the source for a credential, treating a nil one as an
+// error.
+func (c *Client) credential(ctx context.Context) (Credential, error) {
+	cred, err := c.cfg.Credential.Credential(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connect: credential: %w", err)
+	}
+	if cred == nil {
+		return nil, errors.New("connect: credential: the source returned no credential and no error")
+	}
+	return cred, nil
+}
+
+// Run keeps the tunnel up until ctx ends, returning nil, or until the
+// credential is revoked or the session replaced, returning an error that
+// wraps [ErrRevoked] or [ErrReplaced]. It reconnects with backoff after
+// every other failure.
+//
+// When the driver reports [ErrCredentialRefused], Run asks the credential
+// source again and runs the driver once more at once. It stops with
+// ErrRevoked if the source returns the same credential, or if the fresh
+// one is refused too. That covers expiry and rotation without retrying a
+// revoked credential forever.
+//
+// [Client.NetworkChanged] ends the current attempt and reconnects at once
+// without ending Run.
+func (c *Client) Run(ctx context.Context, dev Device) error {
+	defer c.setIdle()
+	c.clearNetworkChanged() // calls made before Run have nothing to end
+	wait := c.cfg.Backoff.Initial
+	var pending Credential // a refetched credential to try next
+	for {
+		c.emit(Event{State: StateConnecting})
+
+		cred := pending
+		pending = nil
+		refetched := cred != nil
+		if cred == nil {
+			var err error
+			if cred, err = c.credential(ctx); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if !c.down(ctx, err, &wait) {
+					return nil
+				}
+				continue
+			}
+		}
+
+		rep := &reporter{c: c}
+		changed, err := c.runDriver(ctx, dev, cred, rep)
+		if ctx.Err() != nil {
+			return nil
+		}
+		upAt, wasUp := rep.upTime()
+
+		switch {
+		case errors.Is(err, ErrRevoked):
+			c.emit(Event{State: StateRevoked, Err: err})
+			return err
+		case errors.Is(err, ErrReplaced):
+			c.emit(Event{State: StateReplaced, Err: err})
+			return err
+		case changed:
+			if wasUp {
+				c.reconnects.Add(1)
+			}
+			wait = c.cfg.Backoff.Initial
+			c.log.Info("network changed; reconnecting")
+			c.emit(Event{State: StateDown, Err: fmt.Errorf("connect: reconnecting: %w", ErrNetworkChanged)})
+			continue
+		case errors.Is(err, ErrCredentialRefused) && !wasUp:
+			if refetched {
+				err = fmt.Errorf("%w: a fresh credential was refused too: %w", ErrRevoked, err)
+				c.emit(Event{State: StateRevoked, Err: err})
+				return err
+			}
+			next, ferr := c.credential(ctx)
+			if ferr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if !c.down(ctx, ferr, &wait) {
+					return nil
+				}
+				continue
+			}
+			if next.equal(cred) {
+				err = fmt.Errorf("%w: the source returned the refused credential again: %w", ErrRevoked, err)
+				c.emit(Event{State: StateRevoked, Err: err})
+				return err
+			}
+			c.log.Info("credential refused; retrying with a fresh one")
+			pending = next
+			continue
+		}
+
+		if wasUp {
+			c.reconnects.Add(1)
+			if time.Since(upAt) > c.stableAfter {
+				wait = c.cfg.Backoff.Initial
+			}
+		}
+		if err == nil {
+			err = errors.New("connect: tunnel ended")
+		}
+		if !c.down(ctx, err, &wait) {
+			return nil
+		}
+	}
+}
+
+// runDriver runs the driver once under its own context, which a
+// NetworkChanged call cancels. changed reports whether one did. The
+// reporter is ended when Run returns, so a late Up is ignored.
+func (c *Client) runDriver(ctx context.Context, dev Device, cred Credential, rep *reporter) (changed bool, err error) {
+	// A call that arrived while no driver ran, such as during the
+	// credential fetch, predates this attempt.
+	c.clearNetworkChanged()
+
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var kicked atomic.Bool
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-c.changed:
+			kicked.Store(true)
+			cancel()
+		case <-actx.Done():
+		}
+	}()
+
+	err = c.cfg.Driver.Run(actx, dev, cred, rep)
+	rep.end()
+	cancel()
+	<-watched
+	return kicked.Load(), err
+}
+
+// clearNetworkChanged discards a pending NetworkChanged call.
+func (c *Client) clearNetworkChanged() {
+	select {
+	case <-c.changed:
+	default:
+	}
+}
+
+// down reports the tunnel down, waits out the backoff and doubles it. A
+// NetworkChanged call cuts the wait short and resets the backoff. It
+// returns false when ctx ended during the wait.
+func (c *Client) down(ctx context.Context, err error, wait *time.Duration) bool {
+	c.log.Warn("tunnel down", "err", err, "retry_in", *wait)
+	c.emit(Event{State: StateDown, Err: err})
+	t := time.NewTimer(*wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.changed:
+		c.log.Info("network changed; retrying now")
+		*wait = c.cfg.Backoff.Initial
+		return true
+	case <-t.C:
+	}
+	*wait = min(*wait*2, c.cfg.Backoff.Max)
+	return true
+}
+
+// reporter is the Reporter for one Driver.Run. Its methods are safe for
+// concurrent use and after Run returns: the counters are atomic, and Up is
+// ignored once the run has ended.
+type reporter struct {
+	c *Client
+
+	mu    sync.Mutex
+	upAt  time.Time // the first Up of this run
+	ended bool
+}
+
+func (r *reporter) Up(nw Network, path Path) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ended {
+		r.c.log.Debug("ignoring Up reported after the driver's Run returned")
+		return
+	}
+	if r.upAt.IsZero() {
+		r.upAt = time.Now()
+	}
+	r.c.pmu.Lock()
+	r.c.path = path
+	r.c.pmu.Unlock()
+
+	state := StateUp
+	if path.Fallback {
+		state = StateFallback
+	}
+	r.c.log.Info("tunnel up", "transport", path.Transport, "fallback", path.Fallback, "network", nw.String())
+	// Emitting under mu orders this event before end, so no Up follows
+	// the Down that reports this run's end.
+	r.c.emit(Event{State: state, Network: nw, Path: path})
+}
+
+func (r *reporter) Sent(n int) {
+	r.c.packetsOut.Add(1)
+	r.c.bytesOut.Add(uint64(n))
+}
+
+func (r *reporter) Received(n int) {
+	r.c.packetsIn.Add(1)
+	r.c.bytesIn.Add(uint64(n))
+}
+
+func (r *reporter) Dropped() { r.c.dropped.Add(1) }
+
+func (r *reporter) Logger() *slog.Logger { return r.c.log }
+
+// end marks the run over; later Up calls are ignored.
+func (r *reporter) end() {
+	r.mu.Lock()
+	r.ended = true
+	r.mu.Unlock()
+}
+
+func (r *reporter) upTime() (time.Time, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.upAt, !r.upAt.IsZero()
+}
