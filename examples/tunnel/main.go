@@ -76,6 +76,7 @@ func run() int {
 		return exitConfig
 	}
 	log := s.Logger
+	s.Masque.AssignmentPolicy = &masque.AssignmentPolicy{AllowedPrefixes: policy.AllowedAddressPrefixes}
 	driver, err := masque.New(s.Masque)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)

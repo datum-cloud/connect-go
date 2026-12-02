@@ -19,14 +19,14 @@ task example:tunnel                                   # join the VPC; Ctrl-C to 
 task example:tunnel -- curl -sS "http://[2001:db8:1::1]/" # exit with the command's status
 ```
 
-`example:tunnel` compiles as you and starts the tunnel with `sudo -E`. The command after `--` runs as the invoking user, receives only a standard `PATH`, and stops if the tunnel goes down. Without the Taskfile:
+`example:tunnel` compiles as you and starts the tunnel with `sudo -E`. The command after `--` runs as the invoking user and receives only a standard `PATH`. If the tunnel goes down, the example stops the direct child before removing routes. Commands that start background processes manage those processes themselves.
 
 ```sh
 go run ./examples/probe -to <workload IPv6 address>
 go run -exec 'sudo -E' ./examples/tunnel -- ping -c 3 <workload IPv6 address>
 ```
 
-Set `MASQUE_ALLOWED_ADDRESSES` to the prefixes the provider may assign client addresses from, and `MASQUE_ALLOWED_ROUTES` to the VPC prefixes you intend to route. The example creates `masque0` and applies the network only when local policy permits it. Any process in the same network namespace can then reach the routed workloads.
+Set `MASQUE_ALLOWED_ADDRESSES` to the prefixes that may contain the provider's full client assignment, and `MASQUE_ALLOWED_ROUTES` to the VPC prefixes you intend to route. The example creates `masque0` and applies the network only when local policy permits it. Any process in the same network namespace can then reach the routed workloads.
 
 ## Configure
 
@@ -46,7 +46,7 @@ Every flag also reads an environment variable.
 | `-h3-retry`        | `MASQUE_H3_RETRY`        | After falling back to HTTP/2, how long to wait before moving back to HTTP/3 without a reconnect. Default `30s`; a negative value turns it off (tunnel only) |
 | `-log-level`       | `MASQUE_LOG_LEVEL`       | `debug`, `info` (default), `warn` or `error`                                                                                                              |
 | `-tun`             | `MASQUE_TUN`             | TUN interface name, default `masque0` (tunnel only)                                                                                                       |
-| `-allow-address`   | `MASQUE_ALLOWED_ADDRESSES` | Comma-separated IPv6 prefixes that can contain the assigned address (tunnel only). |
+| `-allow-address`   | `MASQUE_ALLOWED_ADDRESSES` | Comma-separated IPv6 prefixes that can contain the full client assignment (tunnel only). |
 | `-allow-route`     | `MASQUE_ALLOWED_ROUTES`  | Comma-separated IPv6 prefixes the provider may route. The entry `::/0` opts into the default route only (tunnel only). |
 | `-to`              | `MASQUE_PROBE_TO`        | IPv6 address to ping (probe only)                                                                                                                         |
 

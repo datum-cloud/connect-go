@@ -96,7 +96,7 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 	}
 
 	s := &h3Session{conn: conn, qconn: qconn, ctx: sessCtx, cancel: cancel}
-	if err := s.awaitNetwork(); err != nil {
+	if err := s.awaitNetwork(cfg.AssignmentPolicy); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -105,7 +105,7 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 
 // awaitNetwork waits for the address assignment, then briefly for the
 // routes, which the provider sends right after it.
-func (s *h3Session) awaitNetwork() error {
+func (s *h3Session) awaitNetwork(policy *AssignmentPolicy) error {
 	actx, cancel := context.WithTimeout(s.ctx, assignmentWait)
 	defer cancel()
 	assigned, err := s.conn.ReceiveAddressAssignment(actx)
@@ -121,6 +121,10 @@ func (s *h3Session) awaitNetwork() error {
 	}
 	if !prefix.IsValid() {
 		return ErrNoAssignment
+	}
+	s.network, err = networkFromAssignment(prefix, policy)
+	if err != nil {
+		return err
 	}
 
 	go s.watchAssignments(assigned)
@@ -144,10 +148,7 @@ func (s *h3Session) awaitNetwork() error {
 	if err != nil {
 		return err
 	}
-	s.network, err = networkFrom(prefix, routes, InnerMTU)
-	if err != nil {
-		return err
-	}
+	s.network.Routes = routes
 	s.ranges = ranges
 	go s.watchRoutes(got)
 	return context.Cause(s.ctx)

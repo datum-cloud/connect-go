@@ -45,9 +45,10 @@ type h2Session struct {
 	errOnce sync.Once
 	err     error
 
+	assignmentPolicy *AssignmentPolicy
+
 	nmu        sync.Mutex
 	assignment []netip.Prefix
-	prefix     netip.Prefix
 	ranges     []ipRange
 	routes     []netip.Prefix
 	routesSet  bool
@@ -84,11 +85,12 @@ func dialH2(ctx context.Context, cfg Config, credential string) (Session, error)
 	}
 
 	s := &h2Session{
-		stream:   stream,
-		packets:  make(chan []byte, 256),
-		done:     make(chan struct{}),
-		haveAddr: make(chan struct{}),
-		haveRt:   make(chan struct{}),
+		stream:           stream,
+		packets:          make(chan []byte, 256),
+		done:             make(chan struct{}),
+		assignmentPolicy: cfg.AssignmentPolicy,
+		haveAddr:         make(chan struct{}),
+		haveRt:           make(chan struct{}),
 	}
 	// The session lives as long as ctx, as an HTTP request would.
 	s.stop = context.AfterFunc(ctx, func() { s.close(ctx.Err()) })
@@ -116,7 +118,7 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 		switch typ {
 		case capsuleDatagram:
 			id, pkt, err := parseDatagram(v)
-			if err != nil || id != 0 || !validInboundIPv6(pkt, s.prefix) {
+			if err != nil || id != 0 || !validInboundIPv6(pkt, s.network.Prefix) {
 				continue
 			}
 			select {
@@ -153,7 +155,7 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 func (s *h2Session) acceptAssignment(prefixes []netip.Prefix) error {
 	s.nmu.Lock()
 	defer s.nmu.Unlock()
-	if s.prefix.IsValid() {
+	if s.network.Prefix.IsValid() {
 		if !slices.Equal(s.assignment, prefixes) {
 			return fmt.Errorf("masque: HTTP/2 address assignment: %w", errNetworkChanged)
 		}
@@ -161,11 +163,12 @@ func (s *h2Session) acceptAssignment(prefixes []netip.Prefix) error {
 	}
 	for _, p := range prefixes {
 		if p.Addr().Is6() && !p.Addr().Is4In6() {
-			if _, err := networkFrom(p, nil, InnerMTU); err != nil {
+			network, err := networkFromAssignment(p, s.assignmentPolicy)
+			if err != nil {
 				return err
 			}
 			s.assignment = prefixes
-			s.prefix = p
+			s.network = network
 			close(s.haveAddr)
 			break
 		}
@@ -223,9 +226,8 @@ func (s *h2Session) awaitNetwork(ctx context.Context) error {
 	default:
 	}
 	s.routesSet = true // If the grace period expired, the initial route set is empty.
-	var err error
-	s.network, err = networkFrom(s.prefix, s.routes, InnerMTU)
-	return err
+	s.network.Routes = s.routes
+	return nil
 }
 
 func (s *h2Session) fail(err error) {

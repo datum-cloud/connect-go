@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"time"
 
 	"go.datum.net/connect-go"
@@ -77,11 +78,20 @@ func Dial(ctx context.Context, cfg Config, transport Transport, token string) (S
 	}
 }
 
-// networkFrom builds a Network from an assigned prefix and routes. The
-// client sends from the first address after the prefix's own.
-func networkFrom(prefix netip.Prefix, routes []netip.Prefix, mtu int) (connect.Network, error) {
-	if !prefix.IsValid() || prefix != prefix.Masked() || !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+func validAssignmentPrefix(prefix netip.Prefix) bool {
+	return prefix.IsValid() && prefix == prefix.Masked() && prefix.Addr().Is6() && !prefix.Addr().Is4In6()
+}
+
+// networkFromAssignment checks the whole assigned prefix before deriving the
+// client address. The client sends from the first address after the prefix's own.
+func networkFromAssignment(prefix netip.Prefix, policy *AssignmentPolicy) (connect.Network, error) {
+	if !validAssignmentPrefix(prefix) {
 		return connect.Network{}, fmt.Errorf("masque: provider assigned %s, want a canonical IPv6 prefix", prefix)
+	}
+	if policy != nil && !slices.ContainsFunc(policy.AllowedPrefixes, func(p netip.Prefix) bool {
+		return p.Bits() <= prefix.Bits() && p.Contains(prefix.Addr())
+	}) {
+		return connect.Network{}, fmt.Errorf("masque: assigned prefix %s is outside the assignment policy", prefix)
 	}
 	addr := prefix.Addr()
 	if prefix.Bits() < 128 {
@@ -90,5 +100,5 @@ func networkFrom(prefix netip.Prefix, routes []netip.Prefix, mtu int) (connect.N
 	if !addr.IsGlobalUnicast() {
 		return connect.Network{}, fmt.Errorf("masque: provider assigned %s, want an IPv6 unicast address", prefix)
 	}
-	return connect.Network{Prefix: prefix, Address: addr, Routes: routes, MTU: mtu}, nil
+	return connect.Network{Prefix: prefix, Address: addr, MTU: InnerMTU}, nil
 }

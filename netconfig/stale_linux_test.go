@@ -103,17 +103,36 @@ func TestPlanRoutes(t *testing.T) {
 	}
 }
 
-func TestValidateAllowedAddress(t *testing.T) {
+func TestValidateAllowedAssignment(t *testing.T) {
 	approved := netip.MustParsePrefix("2001:db8:1::/48")
 	address := netip.MustParseAddr("2001:db8:1::1")
-	if err := validateAllowedAddress(address, []netip.Prefix{approved}); err != nil {
-		t.Fatalf("validateAllowedAddress rejected an approved address: %v", err)
-	}
-	if err := validateAllowedAddress(address, nil); err == nil {
-		t.Fatal("validateAllowedAddress accepted an address with no allowlist")
-	}
-	if err := validateAllowedAddress(address, []netip.Prefix{approved, {}}); err == nil {
-		t.Fatal("validateAllowedAddress accepted an invalid allowed prefix")
+	assignment := netip.MustParsePrefix("2001:db8:1::/64")
+	for _, tc := range []struct {
+		name       string
+		assignment netip.Prefix
+		allowed    []netip.Prefix
+		want       bool
+	}{
+		{"approved assignment", assignment, []netip.Prefix{approved}, true},
+		{"omitted assignment", netip.Prefix{}, []netip.Prefix{approved}, true},
+		{"missing allowlist", assignment, nil, false},
+		{"invalid policy prefix", assignment, []netip.Prefix{approved, {}}, false},
+		{"address outside assignment", netip.MustParsePrefix("2001:db8:1:1::/64"), []netip.Prefix{approved}, false},
+		{"address approved but assignment too broad", netip.MustParsePrefix("2001:db8::/32"), []netip.Prefix{approved}, false},
+		{"noncanonical assignment", netip.PrefixFrom(address, 64), []netip.Prefix{approved}, false},
+		{"invalid nonzero assignment", netip.PrefixFrom(address, -1), []netip.Prefix{approved}, false},
+		{"IPv4 assignment", netip.MustParsePrefix("192.0.2.0/24"), []netip.Prefix{approved}, false},
+		{"IPv4-mapped assignment", netip.MustParsePrefix("::ffff:192.0.2.0/120"), []netip.Prefix{approved}, false},
+		{"allowlist entries do not combine", assignment, []netip.Prefix{
+			netip.MustParsePrefix("2001:db8:1::/65"),
+			netip.MustParsePrefix("2001:db8:1:0:8000::/65"),
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateAllowedAssignment(address, tc.assignment, tc.allowed); (err == nil) != tc.want {
+				t.Fatalf("validateAllowedAssignment error = %v, want allowed = %v", err, tc.want)
+			}
+		})
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -74,6 +75,47 @@ func TestDialAssignsNetworkAndForwards(t *testing.T) {
 			}
 			pingSession(t, sess, 1)
 		})
+	}
+}
+
+func TestDialAssignmentPolicy(t *testing.T) {
+	assigned := netip.MustParsePrefix("2001:db8:1::/96")
+	p := masquetest.New(t, masquetest.Options{Prefix: assigned})
+	tests := []struct {
+		name    string
+		allowed netip.Prefix
+		ready   bool
+	}{
+		{"containing prefix", netip.MustParsePrefix("2001:db8:1::/64"), true},
+		{"matching prefix", assigned, true},
+		{"assigned address only", netip.MustParsePrefix("2001:db8:1::1/128"), false},
+		{"different prefix", netip.MustParsePrefix("2001:db8:2::/64"), false},
+	}
+	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+		for _, tt := range tests {
+			t.Run(string(transport)+"/"+tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				cfg := p.Config()
+				cfg.AssignmentPolicy = &masque.AssignmentPolicy{AllowedPrefixes: []netip.Prefix{tt.allowed}}
+				sess, err := masque.Dial(ctx, cfg, transport, p.Token())
+				if sess != nil {
+					defer sess.Close()
+				}
+				if !tt.ready {
+					if sess != nil || err == nil || !strings.Contains(err.Error(), "outside the assignment policy") {
+						t.Fatalf("Dial = (%v, %v), want assignment policy rejection", sess, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := sess.Network().Prefix; got != assigned {
+					t.Errorf("prefix = %s, want %s", got, assigned)
+				}
+			})
+		}
 	}
 }
 

@@ -47,13 +47,13 @@ const routeProtocol netlink.RouteProtocol = 253
 // It refuses to install a route whose destination has an existing main-table
 // route owned by another interface or route manager.
 //
-// The assigned address and each advertised route must pass policy before the
-// interface is changed.
+// The assignment and each advertised route must pass policy before the
+// interface is changed. When nw.Prefix is omitted, the assignment is nw.Address/128.
 func ApplyWithPolicy(ifname string, nw connect.Network, policy RoutePolicy) error {
 	if err := validateAddress(nw.Address); err != nil {
 		return err
 	}
-	if err := validateAllowedAddress(nw.Address, policy.AllowedAddressPrefixes); err != nil {
+	if err := validateAllowedAssignment(nw.Address, nw.Prefix, policy.AllowedAddressPrefixes); err != nil {
 		return err
 	}
 	if err := validateRoutes(nw.Routes, policy); err != nil {
@@ -197,14 +197,20 @@ func validateAddress(addr netip.Addr) error {
 	return nil
 }
 
-func validateAllowedAddress(addr netip.Addr, allowed []netip.Prefix) error {
+func validateAllowedAssignment(addr netip.Addr, assignment netip.Prefix, allowed []netip.Prefix) error {
+	if assignment == (netip.Prefix{}) {
+		assignment = netip.PrefixFrom(addr, 128)
+	}
+	if !ipv6Prefix(assignment) || assignment != assignment.Masked() || !assignment.Contains(addr) {
+		return fmt.Errorf("netconfig: invalid IPv6 assignment %s for address %s", assignment, addr)
+	}
 	for _, p := range allowed {
 		if !ipv6Prefix(p) {
 			return fmt.Errorf("netconfig: invalid allowed IPv6 address prefix %s", p)
 		}
 	}
-	if !slices.ContainsFunc(allowed, func(p netip.Prefix) bool { return p.Contains(addr) }) {
-		return fmt.Errorf("netconfig: assigned address %s is outside the allowed address prefixes", addr)
+	if !prefixAllowed(assignment, allowed) {
+		return fmt.Errorf("netconfig: assigned prefix %s is outside the allowed address prefixes", assignment)
 	}
 	return nil
 }
@@ -288,7 +294,7 @@ func validateRoutes(routes []netip.Prefix, policy RoutePolicy) error {
 			}
 			continue
 		}
-		if !routeAllowed(p.Masked(), policy.AllowedPrefixes) {
+		if !prefixAllowed(p.Masked(), policy.AllowedPrefixes) {
 			return fmt.Errorf("netconfig: route %s is outside the allowed prefixes", p)
 		}
 	}
@@ -299,9 +305,9 @@ func ipv6Prefix(p netip.Prefix) bool {
 	return p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6()
 }
 
-func routeAllowed(route netip.Prefix, allowed []netip.Prefix) bool {
+func prefixAllowed(prefix netip.Prefix, allowed []netip.Prefix) bool {
 	for _, p := range allowed {
-		if p.Bits() <= route.Bits() && p.Contains(route.Addr()) {
+		if p.Bits() <= prefix.Bits() && p.Contains(prefix.Addr()) {
 			return true
 		}
 	}

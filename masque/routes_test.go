@@ -95,16 +95,16 @@ func TestSourcedFrom(t *testing.T) {
 	}
 }
 
-func TestNetworkFrom(t *testing.T) {
-	nw, err := networkFrom(netip.MustParsePrefix("fd00:0:1:0:ff00:1::/96"), nil, InnerMTU)
+func TestNetworkFromAssignment(t *testing.T) {
+	nw, err := networkFromAssignment(netip.MustParsePrefix("2001:db8:1:0:ff00:1::/96"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nw.Address != netip.MustParseAddr("fd00:0:1:0:ff00:1::1") {
+	if nw.Address != netip.MustParseAddr("2001:db8:1:0:ff00:1::1") {
 		t.Errorf("address = %s, want the first after the prefix", nw.Address)
 	}
 	for _, bad := range []string{"192.0.2.0/24", "::ffff:192.0.2.0/120", "2001:db8::1/64", "::/128", "fe80::/64"} {
-		if _, err := networkFrom(netip.MustParsePrefix(bad), nil, InnerMTU); err == nil {
+		if _, err := networkFromAssignment(netip.MustParsePrefix(bad), nil); err == nil {
 			t.Errorf("invalid assignment %s was accepted", bad)
 		}
 	}

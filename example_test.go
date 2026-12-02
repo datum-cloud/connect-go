@@ -22,9 +22,11 @@ import (
 // interface, keeps the tunnel up, and applies the assigned network to the
 // interface every time the tunnel comes up.
 func ExampleClient() {
+	allowedAssignments := []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")}
 	driver, err := masque.New(masque.Config{
-		Authority: "masque.example.net",
-		VPC:       "tenant-namespace/vpc",
+		Authority:        "masque.example.net",
+		VPC:              "tenant-namespace/vpc",
+		AssignmentPolicy: &masque.AssignmentPolicy{AllowedPrefixes: allowedAssignments},
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -50,7 +52,7 @@ func ExampleClient() {
 	}
 
 	policy := netconfig.RoutePolicy{
-		AllowedAddressPrefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")},
+		AllowedAddressPrefixes: allowedAssignments,
 		AllowedPrefixes:        []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/48")},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
