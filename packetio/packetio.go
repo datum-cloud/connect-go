@@ -133,11 +133,11 @@ func (d *Device) ReceivePacket(ctx context.Context) ([]byte, error) {
 	}
 }
 
-// Close closes the device and discards the packets it holds. Calls blocked
-// in any method return an error wrapping os.ErrClosed, as do later calls,
-// and the client reports that as a device failure, which ends its current
-// attempt. A client keeps retrying with a closed device, so stop the client
-// too. Close is idempotent and always returns nil.
+// Close closes the device; packets it still holds are never delivered.
+// Calls blocked in any method return an error wrapping os.ErrClosed, as do
+// later calls, and the client reports that as a device failure, which ends
+// its current attempt. A client keeps retrying with a closed device, so
+// stop the client too. Close is idempotent and always returns nil.
 func (d *Device) Close() error {
 	d.once.Do(func() { close(d.closed) })
 	return nil
