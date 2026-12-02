@@ -5,6 +5,7 @@
 package masque
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"sync"
@@ -30,9 +31,13 @@ var errDriverClosed = errors.New("masque: the driver is closed")
 //
 // The reader stops when the device fails or the pump is stopped. A stopped
 // pump that is blocked in Read exits once that Read returns, which closing
-// the device makes it do.
+// the device makes it do. A device with a ReadContext method, such as a
+// packetio.Device, is read through it instead, and stopping the pump ends
+// that read at once, leaving the device open and its next packet unread.
 type devicePump struct {
 	dev     connect.Device
+	ctx     context.Context    // ends when the pump stops
+	cancel  context.CancelFunc // stop calls it
 	packets chan []byte
 	// requeued holds a packet a Run took but could not send, for the next
 	// Run to send first. Runs on one Driver don't overlap, so one slot is
@@ -45,9 +50,18 @@ type devicePump struct {
 	err      error
 }
 
+// contextReader is a device whose read can be ended: ReadContext is Read
+// that returns ctx's error, without taking a packet, once ctx ends.
+type contextReader interface {
+	ReadContext(ctx context.Context, bufs [][]byte, sizes []int, offset int) (int, error)
+}
+
 func newDevicePump(dev connect.Device) *devicePump {
+	ctx, cancel := context.WithCancel(context.Background())
 	p := &devicePump{
 		dev:      dev,
+		ctx:      ctx,
+		cancel:   cancel,
 		packets:  make(chan []byte, pumpQueue),
 		requeued: make(chan []byte, 1),
 		stopped:  make(chan struct{}),
@@ -66,8 +80,18 @@ func (p *devicePump) run() {
 		bufs[i] = make([]byte, deviceOffset+maxPacket)
 	}
 	sizes := make([]int, n)
+	read := p.dev.Read
+	if cr, ok := p.dev.(contextReader); ok {
+		read = func(bufs [][]byte, sizes []int, offset int) (int, error) {
+			return cr.ReadContext(p.ctx, bufs, sizes, offset)
+		}
+	}
 	for {
-		count, err := p.dev.Read(bufs, sizes, deviceOffset)
+		count, err := read(bufs, sizes, deviceOffset)
+		if err != nil && p.ctx.Err() != nil {
+			// The pump was stopped, which isn't a device failure.
+			return
+		}
 		for i := range count {
 			pkt := append([]byte(nil), bufs[i][deviceOffset:deviceOffset+sizes[i]]...)
 			if err != nil {
@@ -99,9 +123,14 @@ func (p *devicePump) run() {
 }
 
 // stop makes the reader exit after its current Read, or at once when it
-// waits to hand over a packet.
+// waits to hand over a packet or reads a contextReader. It is the pump's
+// single release point and is idempotent. Packets the pump already holds
+// are discarded.
 func (p *devicePump) stop() {
-	p.stopOnce.Do(func() { close(p.stopped) })
+	p.stopOnce.Do(func() {
+		close(p.stopped)
+		p.cancel()
+	})
 }
 
 // unread gives back a packet that a Run took but could not send.
