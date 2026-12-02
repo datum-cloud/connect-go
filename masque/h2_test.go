@@ -7,10 +7,15 @@ package masque
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/quicvarint"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv6"
 )
@@ -140,6 +145,123 @@ func TestH2WritePacketTooBig(t *testing.T) {
 	}
 	if got := sentPacket(t, data); len(got) != 80 {
 		t.Errorf("the provider got a %d-byte packet, want 80", len(got))
+	}
+}
+
+// fixtureSession is an h2Session reading capsules from r.
+func fixtureSession(t *testing.T, r io.Reader) *h2Session {
+	t.Helper()
+	s := &h2Session{
+		packets:  make(chan []byte, 16),
+		done:     make(chan struct{}),
+		haveAddr: make(chan struct{}),
+		haveRt:   make(chan struct{}),
+	}
+	go s.readLoop(newCapsuleReader(r))
+	return s
+}
+
+// sessionErr waits for s to end and returns its error.
+func sessionErr(t *testing.T, s *h2Session) error {
+	t.Helper()
+	select {
+	case <-s.done:
+		return s.err
+	case <-time.After(time.Second):
+		t.Fatal("the session didn't end")
+		return nil
+	}
+}
+
+// stalledReader blocks every read until release closes, and records that it
+// was read.
+type stalledReader struct {
+	read    atomic.Bool
+	release <-chan struct{}
+}
+
+func (r *stalledReader) Read([]byte) (int, error) {
+	r.read.Store(true)
+	<-r.release
+	return 0, io.EOF
+}
+
+// stalledAfter returns a reader that yields b, then stalls until the test
+// ends.
+func stalledAfter(t *testing.T, b []byte) (io.Reader, *stalledReader) {
+	t.Helper()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	rest := &stalledReader{release: release}
+	return io.MultiReader(bytes.NewReader(b), rest), rest
+}
+
+// datagramValue is a DATAGRAM capsule value carrying pkt on context id.
+func datagramValue(id uint64, pkt []byte) []byte {
+	return append(quicvarint.Append(nil, id), pkt...)
+}
+
+func TestH2MalformedCapsuleEndsSession(t *testing.T) {
+	full := capsule(capsuleDatagram, datagramValue(0, ipv6Packet(60, 64)))
+	tests := []struct {
+		name   string
+		stream []byte
+		want   error
+	}{
+		{"DATAGRAM without a context ID", capsule(capsuleDatagram, nil), errMalformedCapsule},
+		{"DATAGRAM with a truncated context ID", capsule(capsuleDatagram, []byte{0x40}), errMalformedCapsule},
+		{"stream ends inside a DATAGRAM", full[:len(full)-1], io.ErrUnexpectedEOF},
+		{"ADDRESS_ASSIGN with a short address", capsule(capsuleAddressAssign, []byte{0, 6, 0xfd}), errMalformedCapsule},
+		{"ROUTE_ADVERTISEMENT with a short address", capsule(capsuleRouteAdvertisement, []byte{6, 0xfd}), errMalformedCapsule},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := fixtureSession(t, bytes.NewReader(tt.stream))
+			if err := sessionErr(t, s); !errors.Is(err, tt.want) {
+				t.Errorf("session error = %v, want %v", err, tt.want)
+			}
+			if n, err := s.ReadPacket(make([]byte, 2000)); n != 0 || err == nil {
+				t.Errorf("ReadPacket = %d, %v; want the session's error", n, err)
+			}
+		})
+	}
+}
+
+func TestH2OversizedCapsuleEndsSession(t *testing.T) {
+	for _, typ := range []uint64{capsuleDatagram, capsuleAddressAssign, 0x2a} {
+		t.Run(fmt.Sprintf("type %#x", typ), func(t *testing.T) {
+			hdr := quicvarint.Append(nil, typ)
+			hdr = quicvarint.Append(hdr, maxCapsuleValue+1)
+			r, value := stalledAfter(t, hdr) // the value never arrives
+			s := fixtureSession(t, r)
+			if err := sessionErr(t, s); !errors.Is(err, errMalformedCapsule) {
+				t.Errorf("session error = %v, want errMalformedCapsule", err)
+			}
+			if value.read.Load() {
+				t.Error("the session read the oversized value")
+			}
+		})
+	}
+}
+
+func TestH2IgnoredCapsulesKeepSession(t *testing.T) {
+	want := ipv6Packet(60, 64)
+	var stream []byte
+	stream = append(stream, capsule(0x2a, make([]byte, maxCapsuleValue))...)
+	stream = append(stream, capsule(capsuleDatagram, datagramValue(1, ipv6Packet(80, 64)))...)
+	stream = append(stream, capsule(capsuleDatagram, datagramValue(0, want))...)
+	r, _ := stalledAfter(t, stream)
+	s := fixtureSession(t, r)
+
+	select {
+	case got := <-s.packets:
+		if !bytes.Equal(got, want) {
+			t.Errorf("first packet delivered is %d bytes, want the %d-byte packet on context 0", len(got), len(want))
+		}
+	case <-s.done:
+		t.Fatalf("the session ended: %v", s.err)
+	case <-time.After(time.Second):
+		t.Fatal("no packet delivered")
 	}
 }
 

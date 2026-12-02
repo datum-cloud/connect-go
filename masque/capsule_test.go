@@ -6,6 +6,7 @@ package masque
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/netip"
 	"testing"
@@ -78,6 +79,16 @@ func TestCapsuleTruncated(t *testing.T) {
 	cr := newCapsuleReader(bytes.NewReader(full[:len(full)-1]))
 	if _, _, err := cr.next(); err != io.ErrUnexpectedEOF {
 		t.Fatalf("truncated capsule = %v, want unexpected EOF", err)
+	}
+}
+
+func TestCapsuleReaderRejectsOversized(t *testing.T) {
+	// Only the header: an oversized capsule fails before its value is read.
+	hdr := quicvarint.Append(nil, capsuleDatagram)
+	hdr = quicvarint.Append(hdr, maxCapsuleValue+1)
+	cr := newCapsuleReader(bytes.NewReader(hdr))
+	if _, _, err := cr.next(); !errors.Is(err, errMalformedCapsule) {
+		t.Fatalf("oversized capsule = %v, want errMalformedCapsule", err)
 	}
 }
 
