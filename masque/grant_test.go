@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 func TestGrantFileReadsBareAndGrantJSON(t *testing.T) {

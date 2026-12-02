@@ -6,12 +6,15 @@ package masque_test
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -116,7 +119,7 @@ func TestDialRefusals(t *testing.T) {
 	}
 }
 
-// harness runs a connect.Client with the masque driver against a provider
+// harness runs a connect.Client against a provider
 // and collects its events.
 type harness struct {
 	client *connect.Client
@@ -130,12 +133,8 @@ type harness struct {
 
 func start(t *testing.T, cfg masque.Config, src connect.CredentialSource) *harness {
 	t.Helper()
-	driver, err := masque.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
 	client, err := connect.New(connect.Config{
-		Driver:     driver,
+		MASQUE:     cfg,
 		Credential: src,
 		Backoff:    connect.Backoff{Initial: 10 * time.Millisecond, Max: 50 * time.Millisecond},
 		Logger:     quietLogger(),
@@ -351,5 +350,53 @@ func TestRevokedCredentialStops(t *testing.T) {
 		h.done <- err // for the cleanup
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run didn't return after the credential was revoked")
+	}
+}
+
+// certificateRejected reports whether err says the provider's certificate
+// failed verification. HTTP/2 keeps the crypto/tls error type; QUIC reports
+// the TLS alert in its own error type, so the text is matched too.
+func certificateRejected(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	return err != nil && strings.Contains(err.Error(), "certificate signed by unknown authority")
+}
+
+func TestUntrustedProviderCertificateFails(t *testing.T) {
+	p := masquetest.New(t, masquetest.Options{})
+	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+		t.Run(string(transport), func(t *testing.T) {
+			cfg := p.Config()
+			cfg.RootCAs = nil // the system roots, which don't hold the fixture's CA
+			cfg.Transport = transport
+			h := start(t, cfg, credential.Static(p.Token()))
+
+			down, _ := h.wait(t, 0, isState(connect.StateDown))
+			if !certificateRejected(down.Err) {
+				t.Errorf("Down error = %v, want a certificate verification failure", down.Err)
+			}
+			for _, ev := range h.snapshot() {
+				if ev.State == connect.StateUp || ev.State == connect.StateFallback {
+					t.Fatalf("the client came up with an untrusted certificate: %v", states(h.snapshot()))
+				}
+			}
+		})
+	}
+}
+
+func TestInsecureSkipVerifyForTestingConnects(t *testing.T) {
+	p := masquetest.New(t, masquetest.Options{})
+	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+		t.Run(string(transport), func(t *testing.T) {
+			cfg := p.Config()
+			cfg.RootCAs = nil
+			cfg.Transport = transport
+			h := start(t, cfg.InsecureSkipVerifyForTesting(), credential.Static(p.Token()))
+			h.wait(t, 0, isState(connect.StateUp))
+		})
 	}
 }

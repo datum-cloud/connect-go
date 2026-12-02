@@ -12,7 +12,7 @@ import (
 	"net/netip"
 	"time"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 // Session is one open CONNECT-IP tunnel.
@@ -52,9 +52,9 @@ const (
 )
 
 // Dial opens one session over transport, which must be TransportH3 or
-// TransportH2, with token as the bearer credential. Most callers use
-// [Driver] through a connect.Client, which adds fallback, credential
-// refresh and reconnects.
+// TransportH2, with token as the bearer credential. Most callers use a
+// connect.Client instead, which adds fallback, credential refresh and
+// reconnects. A configuration error wraps connect.ErrInvalidConfig.
 func Dial(ctx context.Context, cfg Config, transport Transport, token string) (Session, error) {
 	cfg, err := cfg.withDefaults()
 	if err != nil {

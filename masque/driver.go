@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 // deviceOffset is the room kept in front of every packet in a device
@@ -38,17 +38,17 @@ const handoffGrace = 5 * time.Second
 // dialFunc opens one session; Dial in production, a fake in tests.
 type dialFunc func(ctx context.Context, cfg Config, transport Transport, token string) (Session, error)
 
-// Driver is the MASQUE CONNECT-IP driver for a connect.Client. It needs a
-// connect.BearerToken credential. Use one Driver per Client, and don't
-// call Run concurrently: the Driver keeps the HTTP/3 retry backoff and the
+// driver is the MASQUE CONNECT-IP tunnel that a connect.Client runs; the
+// Client builds it from its masque.Config. One driver serves one Client,
+// whose Runs never overlap: it keeps the HTTP/3 retry backoff and the
 // device reader across Runs.
 //
-// The Driver reads the device from one goroutine of its own, which
+// The driver reads the device from one goroutine of its own, which
 // outlives each Run so that packets read during a reconnect reach the next
-// Run instead of being dropped. Call Close once the Client's Run has
-// returned to stop it; the device itself stays open and is the caller's to
-// close.
-type Driver struct {
+// Run instead of being dropped. The Client calls Release once its own Run
+// returns, to stop that reader; the device itself stays open and is the
+// caller's to close.
+type driver struct {
 	cfg     Config
 	dial    dialFunc
 	handoff time.Duration // handoffGrace; shorter in tests
@@ -60,30 +60,50 @@ type Driver struct {
 	closed bool
 }
 
-var _ connect.Driver = (*Driver)(nil)
+var _ connect.Driver = (*driver)(nil)
 
-// New validates cfg and returns a Driver.
-func New(cfg Config) (*Driver, error) {
+// init registers the driver's constructor with the connect package, which
+// imports masque and so always finds it registered.
+func init() {
+	connect.RegisterDriver(func(cfg any) (connect.Driver, error) {
+		c, ok := cfg.(Config)
+		if !ok {
+			return nil, fmt.Errorf("masque: want a masque.Config, got %T", cfg)
+		}
+		return newDriver(c)
+	})
+}
+
+// newDriver validates cfg and returns a driver. Its errors wrap
+// connect.ErrInvalidConfig.
+func newDriver(cfg Config) (*driver, error) {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
 		return nil, err
 	}
-	return &Driver{cfg: cfg, dial: Dial, handoff: handoffGrace, h3Wait: cfg.H3Retry}, nil
+	return &driver{cfg: cfg, dial: Dial, handoff: handoffGrace, h3Wait: cfg.H3Retry}, nil
 }
 
-// Close stops the Driver's device reader and releases the packets it
-// holds. It does not close the device. A reader blocked in a device Read
-// exits once that Read returns, which closing the device makes it do. A
-// Run in progress ends with an error. Run must not be called after Close;
-// it returns an error if it is. Close always returns nil.
-func (d *Driver) Close() error {
+// Release stops the device reader and releases the packets it holds,
+// leaving the device open and the driver usable: the next Run starts a new
+// reader. A reader blocked in a device Read exits once that Read returns,
+// which closing the device makes it do.
+func (d *driver) Release() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.closed = true
 	if d.pump != nil {
 		d.pump.stop()
 		d.pump = nil
 	}
+}
+
+// Close stops the device reader, as Release does, and makes later Runs
+// fail. A Run in progress ends with an error. Close always returns nil.
+func (d *driver) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.Release()
 	return nil
 }
 
@@ -112,7 +132,7 @@ func (d *Driver) Close() error {
 // relies on the move back to return to HTTP/3. An HTTP/3 session that
 // comes up starts the backoff over.
 //
-// Run reads dev through the Driver's device reader, which it keeps for the
+// Run reads dev through the driver's device reader, which it keeps for the
 // next Run when dev is the same device. Devices are compared with ==, so
 // pass the same pointer each time; a device whose dynamic value isn't
 // comparable, such as a struct holding a slice, counts as a new device on
@@ -121,7 +141,7 @@ func (d *Driver) Close() error {
 // Run returns only after every goroutine it started has stopped, so it
 // uses neither r nor dev afterwards. A dev.Write that never returns
 // therefore keeps Run from returning.
-func (d *Driver) Run(ctx context.Context, dev connect.Device, cred connect.Credential, r connect.Reporter) error {
+func (d *driver) Run(ctx context.Context, dev connect.Device, cred connect.Credential, r connect.Reporter) error {
 	token, ok := cred.(connect.BearerToken)
 	if !ok || token == "" {
 		return fmt.Errorf("masque: need a non-empty connect.BearerToken credential, got %T", cred)
@@ -134,6 +154,9 @@ func (d *Driver) Run(ctx context.Context, dev connect.Device, cred connect.Crede
 		return err
 	}
 	log := r.Logger()
+	if d.cfg.insecureSkipVerify {
+		log.Warn("certificate verification is off: InsecureSkipVerifyForTesting is for tests only")
+	}
 	sess, fallback, err := d.connect(ctx, string(token), log)
 	if err != nil {
 		return err
@@ -149,7 +172,7 @@ func (d *Driver) Run(ctx context.Context, dev connect.Device, cred connect.Crede
 // connect opens a session on the first transport that admits it. fallback
 // is true when HTTP/3 was tried, or skipped while it backs off, and HTTP/2
 // used instead.
-func (d *Driver) connect(ctx context.Context, token string, log *slog.Logger) (Session, bool, error) {
+func (d *driver) connect(ctx context.Context, token string, log *slog.Logger) (Session, bool, error) {
 	transports := []Transport{TransportH3, TransportH2}
 	skipped := false
 	switch d.cfg.Transport {
@@ -195,7 +218,7 @@ func (d *Driver) connect(ctx context.Context, token string, log *slog.Logger) (S
 }
 
 // h3Up starts the HTTP/3 retry backoff over: an HTTP/3 session is up.
-func (d *Driver) h3Up() {
+func (d *driver) h3Up() {
 	d.mu.Lock()
 	d.h3Wait = d.cfg.H3Retry
 	d.h3Next = time.Time{}
@@ -204,7 +227,7 @@ func (d *Driver) h3Up() {
 
 // h3Missed records that HTTP/3 failed on connect: it isn't tried again
 // until the current wait has passed.
-func (d *Driver) h3Missed() {
+func (d *driver) h3Missed() {
 	d.mu.Lock()
 	d.h3Next = time.Now().Add(d.h3Wait)
 	d.mu.Unlock()
@@ -212,7 +235,7 @@ func (d *Driver) h3Missed() {
 
 // h3Backoff is how long HTTP/3 still backs off after its last failure, or
 // zero.
-func (d *Driver) h3Backoff() time.Duration {
+func (d *driver) h3Backoff() time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.h3Next.IsZero() {
@@ -222,14 +245,14 @@ func (d *Driver) h3Backoff() time.Duration {
 }
 
 // nextH3Wait is the wait before the next attempt to move back to HTTP/3.
-func (d *Driver) nextH3Wait() time.Duration {
+func (d *driver) nextH3Wait() time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.h3Wait
 }
 
 // h3Failed doubles the wait before the next attempt and returns it.
-func (d *Driver) h3Failed() time.Duration {
+func (d *driver) h3Failed() time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.h3Wait = min(max(d.h3Wait, d.cfg.H3Retry)*2, maxH3Retry)
@@ -268,7 +291,7 @@ func credentialRefused(err error) bool {
 // fails, ctx ends, or the device fails. With moveBack it tries HTTP/3 on a
 // timer and, once a session is admitted, moves the packet loop onto it. It
 // returns once every goroutine it started has stopped.
-func (d *Driver) forward(ctx context.Context, first Session, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
+func (d *driver) forward(ctx context.Context, first Session, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var cur atomic.Pointer[active]
 	cur.Store(&active{sess: first, prefix: first.Network().Prefix})

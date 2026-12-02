@@ -48,9 +48,9 @@ func TestEmptyIsAnError(t *testing.T) {
 }
 
 func TestFunc(t *testing.T) {
-	kp := connect.KeyPair{Public: [32]byte{1}}
-	src := Func(func(context.Context) (connect.Credential, error) { return kp, nil })
-	if got, err := src.Credential(context.Background()); err != nil || got != connect.Credential(kp) {
-		t.Errorf("Func = %v, %v; want the key pair", got, err)
+	tok := connect.BearerToken("from-app")
+	src := Func(func(context.Context) (connect.Credential, error) { return tok, nil })
+	if got, err := src.Credential(context.Background()); err != nil || got != connect.Credential(tok) {
+		t.Errorf("Func = %v, %v; want the app's token", got, err)
 	}
 }

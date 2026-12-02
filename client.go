@@ -13,10 +13,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.datum.net/connect-go/internal/core"
+	"go.datum.net/connect-go/masque"
 )
 
-// State is where a Client is in its session lifecycle. The states are the
-// same for every driver.
+// State is where a Client is in its session lifecycle.
 type State string
 
 // Client states. Revoked and Replaced are terminal; the others are part of
@@ -45,7 +47,8 @@ type Stats struct {
 	BytesOut, BytesIn     uint64
 	// Reconnects counts tunnels that came up and later went down.
 	Reconnects uint64
-	// Dropped counts device packets a driver did not send.
+	// Dropped counts device packets the Client did not send, such as those
+	// from outside the assigned prefix.
 	Dropped uint64
 	// Path is the path of the current or last tunnel.
 	Path Path
@@ -68,23 +71,26 @@ var stableAfter = time.Minute
 // eventBuffer is how many events Events holds for a slow reader.
 const eventBuffer = 16
 
-// Config describes a Client.
+// Config describes a Client: its MASQUE tunnel configuration, a credential
+// source, and optionally a backoff and a logger.
 type Config struct {
-	// Driver runs the tunnel, such as a masque.Driver.
-	Driver Driver
-	// Credential supplies the driver's credential for every attempt.
+	// MASQUE describes how to reach the provider and which VPC to join.
+	// Required: its Authority and VPC must be set.
+	MASQUE masque.Config
+	// Credential supplies the bearer token for every attempt. Required.
 	Credential CredentialSource
 	// Backoff bounds the wait between attempts. Zero values take
 	// DefaultBackoff's.
 	Backoff Backoff
-	// Logger receives the client's and the driver's logs. Nil means
+	// Logger receives the client's logs, the tunnel's included. Nil means
 	// slog.Default.
 	Logger *slog.Logger
 }
 
-// Client keeps one tunnel up through its Driver.
+// Client keeps one MASQUE tunnel up.
 type Client struct {
 	cfg         Config
+	driver      core.Driver
 	log         *slog.Logger
 	stableAfter time.Duration
 
@@ -107,14 +113,23 @@ type Client struct {
 	path Path
 }
 
-// New validates cfg and returns a Client.
+// New validates the complete cfg and returns a Client. Every error it
+// returns wraps [ErrInvalidConfig]: a credential source or a required part
+// of the MASQUE configuration is missing or malformed.
 func New(cfg Config) (*Client, error) {
-	if cfg.Driver == nil {
-		return nil, errors.New("connect: Driver is required")
-	}
 	if cfg.Credential == nil {
-		return nil, errors.New("connect: Credential is required")
+		return nil, core.InvalidConfig("connect: Credential is required")
 	}
+	d, err := core.NewDriver(cfg.MASQUE)
+	if err != nil {
+		return nil, err
+	}
+	return newClient(cfg, d), nil
+}
+
+// newClient returns a Client that runs d, filling in cfg's defaults. Tests
+// pass a fake d.
+func newClient(cfg Config, d core.Driver) *Client {
 	if cfg.Backoff.Initial <= 0 {
 		cfg.Backoff.Initial = DefaultBackoff.Initial
 	}
@@ -126,12 +141,13 @@ func New(cfg Config) (*Client, error) {
 	}
 	return &Client{
 		cfg:         cfg,
+		driver:      d,
 		log:         cfg.Logger,
 		stableAfter: stableAfter,
 		events:      make(chan Event, eventBuffer),
 		state:       StateDown,
 		changed:     make(chan struct{}, 1),
-	}, nil
+	}
 }
 
 // Events delivers state changes in order. It is never closed; stop reading
@@ -177,7 +193,7 @@ func (c *Client) Network() (Network, bool) {
 // Backoff.Initial. Run does not return because of it.
 //
 // It never blocks, may be called from any goroutine at any time, and does
-// nothing when Run is not running a driver or waiting to retry. Calls that
+// nothing when Run is not running a tunnel or waiting to retry. Calls that
 // arrive before Run handles the first are merged into one.
 func (c *Client) NetworkChanged() {
 	select {
@@ -253,20 +269,29 @@ func (c *Client) credential(ctx context.Context) (Credential, error) {
 	return cred, nil
 }
 
-// Run keeps the tunnel up until ctx ends, returning nil, or until the
-// credential is revoked or the session replaced, returning an error that
-// wraps [ErrRevoked] or [ErrReplaced]. It reconnects with backoff after
-// every other failure.
+// Run keeps the tunnel up, forwarding packets between it and dev, until ctx
+// ends, returning nil, or until the credential is revoked or the session
+// replaced, returning an error that wraps [ErrRevoked] or [ErrReplaced]. It
+// reconnects with backoff after every other failure.
 //
-// When the driver reports [ErrCredentialRefused], Run asks the credential
-// source again and runs the driver once more at once. It stops with
+// When the provider refuses the credential ([ErrCredentialRefused]), Run
+// asks the credential source again and connects once more at once. It stops with
 // ErrRevoked if the source returns the same credential, or if the fresh
 // one is refused too. That covers expiry and rotation without retrying a
 // revoked credential forever.
 //
 // [Client.NetworkChanged] ends the current attempt and reconnects at once
 // without ending Run.
+//
+// Run reads dev from one goroutine that lasts across reconnects, so a
+// packet read during a reconnect reaches the next tunnel. When Run returns
+// it stops that reader and leaves dev open: closing the device is the
+// caller's, after Run has returned. A device Read can't be interrupted, so
+// the stopped reader exits only once its current Read returns, and the
+// packets that Read returns are dropped. Calling Run again on a device
+// that stays open can therefore lose the first batch the host sends.
 func (c *Client) Run(ctx context.Context, dev Device) error {
+	defer c.driver.Release()
 	defer c.setIdle()
 	c.clearNetworkChanged() // calls made before Run have nothing to end
 	wait := c.cfg.Backoff.Initial
@@ -328,7 +353,7 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 				}
 				continue
 			}
-			if next.equal(cred) {
+			if core.Equal(next, cred) {
 				err = fmt.Errorf("%w: the source returned the refused credential again: %w", ErrRevoked, err)
 				c.emit(Event{State: StateRevoked, Err: err})
 				return err
@@ -353,7 +378,7 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 	}
 }
 
-// runDriver runs the driver once under its own context, which a
+// runDriver runs the tunnel once under its own context, which a
 // NetworkChanged call cancels. changed reports whether one did. The
 // reporter is ended when Run returns, so a late Up is ignored.
 func (c *Client) runDriver(ctx context.Context, dev Device, cred Credential, rep *reporter) (changed bool, err error) {
@@ -375,7 +400,7 @@ func (c *Client) runDriver(ctx context.Context, dev Device, cred Credential, rep
 		}
 	}()
 
-	err = c.cfg.Driver.Run(actx, dev, cred, rep)
+	err = c.driver.Run(actx, dev, cred, rep)
 	rep.end()
 	cancel()
 	<-watched
@@ -411,7 +436,7 @@ func (c *Client) down(ctx context.Context, err error, wait *time.Duration) bool 
 	return true
 }
 
-// reporter is the Reporter for one Driver.Run. Its methods are safe for
+// reporter is the core.Reporter for one run of the tunnel. Its methods are safe for
 // concurrent use and after Run returns: the counters are atomic, and Up is
 // ignored once the run has ended.
 type reporter struct {
@@ -459,6 +484,8 @@ func (r *reporter) Received(n int) {
 func (r *reporter) Dropped() { r.c.dropped.Add(1) }
 
 func (r *reporter) Logger() *slog.Logger { return r.c.log }
+
+var _ core.Reporter = (*reporter)(nil)
 
 // end marks the run over; later Up calls are ignored.
 func (r *reporter) end() {

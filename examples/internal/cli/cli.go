@@ -28,7 +28,6 @@ type Flags struct {
 	Authority      string
 	ServerName     string
 	CAFile         string
-	Insecure       bool
 	VPC            string
 	CredentialFile string
 	CredentialEnv  string
@@ -37,8 +36,8 @@ type Flags struct {
 	LogLevel       string
 }
 
-// Settings is what the flags build: the MASQUE driver's config, the
-// credential source and the logger.
+// Settings is what the flags build: the MASQUE config, the credential
+// source and the logger.
 type Settings struct {
 	Masque     masque.Config
 	Credential connect.CredentialSource
@@ -56,8 +55,6 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 		"TLS server name to verify; default the authority's host ($MASQUE_SERVER_NAME)")
 	fs.StringVar(&f.CAFile, "ca", env("MASQUE_CA_FILE", ""),
 		"PEM file of the CA that signs the provider's certificate; default the system roots ($MASQUE_CA_FILE)")
-	fs.BoolVar(&f.Insecure, "insecure", env("MASQUE_INSECURE", "") == "true",
-		"skip certificate verification, for testing only ($MASQUE_INSECURE=true)")
 	fs.StringVar(&f.VPC, "vpc", env("MASQUE_VPC", ""),
 		"Galactic-VPC selector, namespace/name; default the grant JSON's vpc ($MASQUE_VPC)")
 	fs.StringVar(&f.CredentialFile, "credential-file", env("MASQUE_CREDENTIAL_FILE", ""),
@@ -79,8 +76,8 @@ type grantSource interface {
 	Grant() (masque.Grant, error)
 }
 
-// Settings builds the driver config, credential source and logger from the
-// flags.
+// Settings builds the MASQUE config, credential source and logger from
+// the flags.
 func (f *Flags) Settings() (Settings, error) {
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(f.LogLevel)); err != nil {
@@ -130,15 +127,14 @@ func (f *Flags) Settings() (Settings, error) {
 
 	return Settings{
 		Masque: masque.Config{
-			Endpoint:           f.Endpoint,
-			Authority:          f.Authority,
-			ServerName:         f.ServerName,
-			RootCAs:            roots,
-			InsecureSkipVerify: f.Insecure,
-			VPC:                vpc,
-			Transport:          masque.Transport(strings.ToLower(f.Transport)),
-			DialTimeout:        15 * time.Second,
-			H3Retry:            h3Retry,
+			Endpoint:    f.Endpoint,
+			Authority:   f.Authority,
+			ServerName:  f.ServerName,
+			RootCAs:     roots,
+			VPC:         vpc,
+			Transport:   masque.Transport(strings.ToLower(f.Transport)),
+			DialTimeout: 15 * time.Second,
+			H3Retry:     h3Retry,
 		},
 		Credential: src,
 		Logger:     logger,

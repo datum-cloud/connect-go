@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"sync"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 // pumpQueue is how many read packets wait for a Run, such as during a
@@ -25,7 +25,7 @@ var errDriverClosed = errors.New("masque: the driver is closed")
 //
 // A device read can't be interrupted, so a reader per Run would outlive its
 // Run blocked in Read, and take and drop the first packet the host sends
-// after a reconnect. One reader per device, kept by the Driver across
+// after a reconnect. One reader per device, kept by the driver across
 // Runs, loses nothing: packets read between Runs wait for the next one.
 //
 // The reader stops when the device fails or the pump is stopped. A stopped
@@ -35,7 +35,7 @@ type devicePump struct {
 	dev     connect.Device
 	packets chan []byte
 	// requeued holds a packet a Run took but could not send, for the next
-	// Run to send first. Runs on one Driver don't overlap, so one slot is
+	// Run to send first. Runs on one driver don't overlap, so one slot is
 	// enough.
 	requeued chan []byte
 	stopped  chan struct{} // closed by stop
@@ -124,7 +124,7 @@ func (p *devicePump) failed() bool {
 
 // pumpFor returns the pump reading dev, starting one for a new device or
 // after the last one failed, and stopping the one it replaces.
-func (d *Driver) pumpFor(dev connect.Device) (*devicePump, error) {
+func (d *driver) pumpFor(dev connect.Device) (*devicePump, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {

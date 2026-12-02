@@ -12,7 +12,7 @@ import (
 	"os"
 	"strings"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 // Grant is the part of the JSON that the grant authority's `grant create`

@@ -4,13 +4,13 @@
 
 // Tunnel is an example of a VPN-style client built on the SDK, the shape
 // datum-connect takes. It joins a Datum gVPC through the MASQUE provider:
-// it creates a TUN interface, keeps a tunnel up with a connect.Client and
-// the MASQUE driver, and applies the assigned address and the VPC's routes
+// it creates a TUN interface, keeps a tunnel up with a connect.Client, and
+// applies the assigned address and the VPC's routes
 // to the interface with netconfig, so any process on the host reaches gVPC
 // workloads directly.
 //
-// It shows the pieces an application wires together: masque.New for the
-// driver, connect.New for the client, tun.Create for the device, the
+// It shows the pieces an application wires together: connect.New for the
+// client, built from a masque.Config, tun.Create for the device, the
 // Events loop that applies each network, and the errors that end Run.
 //
 // It needs Linux, root (or CAP_NET_ADMIN) and /dev/net/tun. With a command
@@ -67,15 +67,7 @@ func run() int {
 		return exitConfig
 	}
 	log := s.Logger
-	driver, err := masque.New(s.Masque)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "tunnel:", err)
-		return exitConfig
-	}
-	// Close stops the driver's device reader. The deferred calls run after
-	// client.Run has returned, as Close requires.
-	defer driver.Close()
-	client, err := connect.New(connect.Config{Driver: driver, Credential: s.Credential, Logger: log})
+	client, err := connect.New(connect.Config{MASQUE: s.Masque, Credential: s.Credential, Logger: log})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
 		return exitConfig

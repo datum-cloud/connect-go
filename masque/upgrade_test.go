@@ -19,7 +19,7 @@ import (
 
 	wgtun "golang.zx2c4.com/wireguard/tun"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 var testPrefix = netip.MustParsePrefix("fd00:0:1::/96")
@@ -213,10 +213,10 @@ func returns(sess Session, err error) func(Transport) (Session, error) {
 
 var errUDPBlocked = errors.New("QUIC handshake timed out")
 
-func newTestDriver(t *testing.T, cfg Config, s *script) *Driver {
+func newTestDriver(t *testing.T, cfg Config, s *script) *driver {
 	t.Helper()
 	cfg.Authority, cfg.VPC = "192.0.2.10", "ns/net"
-	d, err := New(cfg)
+	d, err := newDriver(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func newTestDriver(t *testing.T, cfg Config, s *script) *Driver {
 }
 
 // runDriver starts d.Run and returns a channel with its result.
-func runDriver(ctx context.Context, d *Driver, dev connect.Device, r connect.Reporter) <-chan error {
+func runDriver(ctx context.Context, d *driver, dev connect.Device, r connect.Reporter) <-chan error {
 	done := make(chan error, 1)
 	go func() { done <- d.Run(ctx, dev, connect.BearerToken("t"), r) }()
 	return done

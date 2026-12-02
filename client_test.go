@@ -15,20 +15,43 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"go.datum.net/connect-go/internal/core"
 )
 
-// step is what one fake Driver.Run does.
-type step func(ctx context.Context, cred Credential, r Reporter) error
+// step is what one fake driver Run does.
+type step func(ctx context.Context, cred Credential, r core.Reporter) error
 
 // fakeDriver runs its steps in order, one per Run call, and blocks until
 // ctx ends once they are used up.
 type fakeDriver struct {
-	mu    sync.Mutex
-	steps []step
-	creds []Credential
+	mu       sync.Mutex
+	steps    []step
+	creds    []Credential
+	released int
 }
 
-func (d *fakeDriver) Run(ctx context.Context, _ Device, cred Credential, r Reporter) error {
+func (d *fakeDriver) Release() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.released++
+}
+
+func (d *fakeDriver) releases() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.released
+}
+
+// newFake is New with a fake driver in place of the MASQUE one.
+func newFake(d core.Driver, cfg Config) (*Client, error) {
+	if cfg.Credential == nil {
+		return nil, core.InvalidConfig("connect: Credential is required")
+	}
+	return newClient(cfg, d), nil
+}
+
+func (d *fakeDriver) Run(ctx context.Context, _ Device, cred Credential, r core.Reporter) error {
 	d.mu.Lock()
 	d.creds = append(d.creds, cred)
 	var s step
@@ -73,21 +96,20 @@ var testNetwork = Network{
 }
 
 func upAndWait(path Path) step {
-	return func(ctx context.Context, _ Credential, r Reporter) error {
+	return func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, path)
 		<-ctx.Done()
 		return ctx.Err()
 	}
 }
 
-func refused(context.Context, Credential, Reporter) error {
+func refused(context.Context, Credential, core.Reporter) error {
 	return errors.Join(ErrCredentialRefused, errors.New("provider answered 403"))
 }
 
-func newTestClient(t *testing.T, d Driver, src CredentialSource) *Client {
+func newTestClient(t *testing.T, d core.Driver, src CredentialSource) *Client {
 	t.Helper()
-	c, err := New(Config{
-		Driver:     d,
+	c, err := newFake(d, Config{
 		Credential: src,
 		Backoff:    Backoff{Initial: time.Millisecond, Max: 2 * time.Millisecond},
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -202,7 +224,7 @@ func TestFreshCredentialRefusedTooRevokes(t *testing.T) {
 }
 
 func TestReplacedStops(t *testing.T) {
-	d := &fakeDriver{steps: []step{func(context.Context, Credential, Reporter) error {
+	d := &fakeDriver{steps: []step{func(context.Context, Credential, core.Reporter) error {
 		return errors.Join(ErrReplaced, errors.New("closed by provider"))
 	}}}
 	c := newTestClient(t, d, &seqSource{creds: []Credential{BearerToken("t")}})
@@ -215,7 +237,7 @@ func TestReplacedStops(t *testing.T) {
 }
 
 func TestTransientFailureReconnects(t *testing.T) {
-	drop := func(ctx context.Context, _ Credential, r Reporter) error {
+	drop := func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, Path{Transport: "h3"})
 		return errors.New("tunnel read: connection reset")
 	}
@@ -234,7 +256,7 @@ func TestTransientFailureReconnects(t *testing.T) {
 }
 
 func TestReporterCountsTraffic(t *testing.T) {
-	d := &fakeDriver{steps: []step{func(ctx context.Context, _ Credential, r Reporter) error {
+	d := &fakeDriver{steps: []step{func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, Path{Transport: "h3"})
 		r.Sent(100)
 		r.Sent(50)
@@ -256,26 +278,34 @@ func TestReporterCountsTraffic(t *testing.T) {
 	}
 }
 
-func TestNewRequiresDriverAndCredential(t *testing.T) {
-	if _, err := New(Config{Credential: &seqSource{creds: []Credential{BearerToken("t")}}}); err == nil {
-		t.Error("a config without a driver was accepted")
-	}
-	if _, err := New(Config{Driver: &fakeDriver{}}); err == nil {
-		t.Error("a config without a credential source was accepted")
-	}
-}
-
 func TestCredentialEquality(t *testing.T) {
-	if !BearerToken("a").equal(BearerToken("a")) || BearerToken("a").equal(BearerToken("b")) {
+	if !core.Equal(BearerToken("a"), BearerToken("a")) || core.Equal(BearerToken("a"), BearerToken("b")) {
 		t.Error("BearerToken equality")
 	}
-	k := KeyPair{Public: [32]byte{1}}
-	if !k.equal(k) || k.equal(KeyPair{Public: [32]byte{2}}) || k.equal(BearerToken("a")) {
-		t.Error("KeyPair equality")
+	if core.Equal(BearerToken("a"), nil) || !core.Equal(nil, nil) {
+		t.Error("nil credential equality")
 	}
 }
 
-func failing(context.Context, Credential, Reporter) error {
+func TestRunReleasesDriverOnReturn(t *testing.T) {
+	d := &fakeDriver{steps: []step{upAndWait(Path{Transport: "h3"})}}
+	c := newTestClient(t, d, &seqSource{creds: []Credential{BearerToken("t")}})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := run(ctx, c)
+	waitState(t, c, StateUp)
+	if n := d.releases(); n != 0 {
+		t.Errorf("driver released %d times while Run runs, want 0", n)
+	}
+	cancel()
+	if err := waitDone(t, done); err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+	if n := d.releases(); n != 1 {
+		t.Errorf("driver released %d times after Run returned, want 1", n)
+	}
+}
+
+func failing(context.Context, Credential, core.Reporter) error {
 	return errors.New("dial: connection refused")
 }
 
@@ -380,7 +410,7 @@ func TestEmitConcurrentWithReader(t *testing.T) {
 }
 
 func TestStateAndNetworkFollowTransitions(t *testing.T) {
-	drop := func(ctx context.Context, _ Credential, r Reporter) error {
+	drop := func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, Path{Transport: "h3"})
 		return errors.New("tunnel read: connection reset")
 	}
@@ -424,7 +454,7 @@ func TestStateAndNetworkFollowTransitions(t *testing.T) {
 }
 
 func TestTerminalStateSticksAfterRun(t *testing.T) {
-	d := &fakeDriver{steps: []step{func(context.Context, Credential, Reporter) error { return ErrReplaced }}}
+	d := &fakeDriver{steps: []step{func(context.Context, Credential, core.Reporter) error { return ErrReplaced }}}
 	c := newTestClient(t, d, &seqSource{creds: []Credential{BearerToken("t")}})
 	waitDone(t, run(context.Background(), c))
 	if s := c.State(); s != StateReplaced {
@@ -434,8 +464,7 @@ func TestTerminalStateSticksAfterRun(t *testing.T) {
 
 func TestNetworkChangedReconnectsAtOnce(t *testing.T) {
 	d := &fakeDriver{steps: []step{upAndWait(Path{Transport: "h3"}), upAndWait(Path{Transport: "h3"})}}
-	c, err := New(Config{
-		Driver:     d,
+	c, err := newFake(d, Config{
 		Credential: &seqSource{creds: []Credential{BearerToken("t")}},
 		// A backoff wait would fail the test's deadline.
 		Backoff: Backoff{Initial: time.Hour, Max: time.Hour},
@@ -474,8 +503,7 @@ func TestNetworkChangedReconnectsAtOnce(t *testing.T) {
 
 func TestNetworkChangedSkipsBackoffWait(t *testing.T) {
 	d := &fakeDriver{steps: []step{failing, upAndWait(Path{Transport: "h3"})}}
-	c, err := New(Config{
-		Driver:     d,
+	c, err := newFake(d, Config{
 		Credential: &seqSource{creds: []Credential{BearerToken("t")}},
 		Backoff:    Backoff{Initial: time.Hour, Max: time.Hour},
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -586,8 +614,7 @@ func TestCredentialSourceErrorRetries(t *testing.T) {
 
 func TestCancelDuringBackoffReturnsPromptly(t *testing.T) {
 	d := &fakeDriver{steps: []step{failing}}
-	c, err := New(Config{
-		Driver:     d,
+	c, err := newFake(d, Config{
 		Credential: &seqSource{creds: []Credential{BearerToken("t")}},
 		Backoff:    Backoff{Initial: time.Hour, Max: time.Hour},
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -667,8 +694,7 @@ func backoffAfterSession(t *testing.T, stable time.Duration, session step) []tim
 
 	steps := append(failSteps(3), session, failing, upAndWait(Path{Transport: "h3"}))
 	h := &retryLog{}
-	c, err := New(Config{
-		Driver:     &fakeDriver{steps: steps},
+	c, err := newFake(&fakeDriver{steps: steps}, Config{
 		Credential: &seqSource{creds: []Credential{BearerToken("t")}},
 		Backoff:    Backoff{Initial: time.Millisecond, Max: time.Second},
 		Logger:     slog.New(h),
@@ -682,7 +708,7 @@ func backoffAfterSession(t *testing.T, stable time.Duration, session step) []tim
 }
 
 func TestBackoffResetsAfterStableSession(t *testing.T) {
-	session := func(ctx context.Context, _ Credential, r Reporter) error {
+	session := func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, Path{Transport: "h3"})
 		time.Sleep(30 * time.Millisecond)
 		return errors.New("tunnel read: connection reset")
@@ -696,7 +722,7 @@ func TestBackoffResetsAfterStableSession(t *testing.T) {
 }
 
 func TestBackoffKeepsGrowingAfterShortSession(t *testing.T) {
-	session := func(ctx context.Context, _ Credential, r Reporter) error {
+	session := func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, Path{Transport: "h3"})
 		return errors.New("tunnel read: connection reset")
 	}
@@ -711,7 +737,7 @@ func TestStableWindowStartsAtFirstUp(t *testing.T) {
 	// The session comes up, stays up past the window, then reports Up
 	// again (as a move back to HTTP/3 does) just before it ends. Measured
 	// from the last Up it would look short.
-	session := func(ctx context.Context, _ Credential, r Reporter) error {
+	session := func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, Path{Transport: "h2", Fallback: true})
 		time.Sleep(30 * time.Millisecond)
 		r.Up(testNetwork, Path{Transport: "h3"})
@@ -724,8 +750,8 @@ func TestStableWindowStartsAtFirstUp(t *testing.T) {
 }
 
 func TestReporterAfterRunReturns(t *testing.T) {
-	leaked := make(chan Reporter, 1)
-	d := &fakeDriver{steps: []step{func(ctx context.Context, _ Credential, r Reporter) error {
+	leaked := make(chan core.Reporter, 1)
+	d := &fakeDriver{steps: []step{func(ctx context.Context, _ Credential, r core.Reporter) error {
 		r.Up(testNetwork, Path{Transport: "h3"})
 		leaked <- r
 		return ErrReplaced
