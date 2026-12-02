@@ -100,6 +100,10 @@ What the client gives you:
 | [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
 | [`connect-go/masque/masquetest`](masque/masquetest/provider.go) | An in-process MASQUE provider for your tests. It speaks real CONNECT-IP over HTTP/3 and HTTP/2 on localhost, and can refuse HTTP/3, rotate its token and end sessions |
 
+## SDKs in other languages
+
+[docs/sdk/contract.md](docs/sdk/contract.md) is the contract that SDKs for other languages follow: the client's states and events, credential handling, the MASQUE behavior on the wire, device modes, and the conformance scenarios that prove an SDK matches this library. It is a draft and changes with this library until v1.
+
 ## How a MASQUE connection works
 
 1. The driver dials the provider over HTTP/3 (QUIC on UDP port 443). If that fails, or the provider refuses HTTP/3 with a 503, it uses HTTP/2 over TLS on TCP port 443.
