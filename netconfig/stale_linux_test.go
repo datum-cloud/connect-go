@@ -46,7 +46,7 @@ func TestStaleAddrs(t *testing.T) {
 	}
 }
 
-func TestStaleRoutes(t *testing.T) {
+func TestPlanRoutes(t *testing.T) {
 	const index = 7
 	route := func(dst string, mod func(*netlink.Route)) netlink.Route {
 		_, n, err := net.ParseCIDR(dst)
@@ -55,7 +55,7 @@ func TestStaleRoutes(t *testing.T) {
 		}
 		r := netlink.Route{
 			LinkIndex: index, Dst: n, Family: netlink.FAMILY_V6,
-			Protocol: unix.RTPROT_BOOT, Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN,
+			Protocol: routeProtocol, Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN,
 		}
 		if mod != nil {
 			mod(&r)
@@ -71,9 +71,7 @@ func TestStaleRoutes(t *testing.T) {
 		route("fd20:0:96::/64", func(r *netlink.Route) { r.Protocol = unix.RTPROT_STATIC }),
 		route("fd20:0:95::/64", func(r *netlink.Route) { r.Type = unix.RTN_LOCAL }),
 		route("fd20:0:94::/64", func(r *netlink.Route) { r.Table = unix.RT_TABLE_LOCAL }),
-		route("fd20:0:93::/64", func(r *netlink.Route) { r.Table = 0 }), // no table reported: main
-		route("fe80::/64", nil),
-		route("ff00::/8", nil),
+		route("fd20:0:93::/64", func(r *netlink.Route) { r.Protocol = unix.RTPROT_BOOT }),
 		route("10.0.0.0/8", func(r *netlink.Route) { r.Family = netlink.FAMILY_V4 }),
 		route("::/0", func(r *netlink.Route) { r.Dst = nil }), // default route
 	}
@@ -81,13 +79,82 @@ func TestStaleRoutes(t *testing.T) {
 		netip.MustParsePrefix("fd00:0:1::/48"),
 		netip.MustParsePrefix("fd20:0:42::1/64"),
 	}
-	var got []string
-	for _, r := range staleRoutes(routes, index, want) {
-		got = append(got, r.Dst.String())
+	keep, stale, err := planRoutes(routes, index, want)
+	if err != nil {
+		t.Fatal(err)
 	}
-	wantStale := []string{"fd20:0:99::/64", "fd20:0:93::/64"}
+	for _, p := range want {
+		if keep[p.Masked()].LinkIndex != index {
+			t.Errorf("missing owned route to %s", p)
+		}
+	}
+	var got []string
+	for _, r := range stale {
+		got = append(got, routePrefix(r).String())
+	}
+	wantStale := []string{"fd20:0:99::/64", "::/0"}
 	if !slices.Equal(got, wantStale) {
-		t.Fatalf("staleRoutes = %v, want %v", got, wantStale)
+		t.Fatalf("stale routes = %v, want %v", got, wantStale)
+	}
+
+	foreign := route("2001:db8::/32", func(r *netlink.Route) { r.LinkIndex = index + 1 })
+	if _, _, err := planRoutes([]netlink.Route{foreign}, index, []netip.Prefix{routePrefix(foreign)}); err == nil {
+		t.Fatal("planRoutes allowed replacing a foreign route")
+	}
+}
+
+func TestValidateAllowedAddress(t *testing.T) {
+	approved := netip.MustParsePrefix("2001:db8:1::/48")
+	address := netip.MustParseAddr("2001:db8:1::1")
+	if err := validateAllowedAddress(address, []netip.Prefix{approved}); err != nil {
+		t.Fatalf("validateAllowedAddress rejected an approved address: %v", err)
+	}
+	if err := validateAllowedAddress(address, nil); err == nil {
+		t.Fatal("validateAllowedAddress accepted an address with no allowlist")
+	}
+	if err := validateAllowedAddress(address, []netip.Prefix{approved, {}}); err == nil {
+		t.Fatal("validateAllowedAddress accepted an invalid allowed prefix")
+	}
+}
+
+func TestValidateRoutes(t *testing.T) {
+	approved := netip.MustParsePrefix("2001:db8:1::/48")
+	narrower := netip.MustParsePrefix("2001:db8:1:2::/64")
+	wider := netip.MustParsePrefix("2001:db8::/32")
+	defaultRoute := netip.MustParsePrefix("::/0")
+	for _, tc := range []struct {
+		name   string
+		policy RoutePolicy
+		routes []netip.Prefix
+		allow  bool
+	}{
+		{"address only", RoutePolicy{}, nil, true},
+		{"explicit approval needed", RoutePolicy{}, []netip.Prefix{approved}, false},
+		{"covered routes", RoutePolicy{AllowedPrefixes: []netip.Prefix{approved}}, []netip.Prefix{approved, narrower}, true},
+		{"wider route", RoutePolicy{AllowedPrefixes: []netip.Prefix{approved}}, []netip.Prefix{wider}, false},
+		{"default requires separate approval", RoutePolicy{AllowedPrefixes: []netip.Prefix{defaultRoute}}, []netip.Prefix{defaultRoute}, false},
+		{"default explicitly approved", RoutePolicy{AllowDefaultRoute: true}, []netip.Prefix{defaultRoute}, true},
+		{"default approval is not a prefix allowlist", RoutePolicy{AllowDefaultRoute: true}, []netip.Prefix{approved}, false},
+		{"invalid route", RoutePolicy{AllowedPrefixes: []netip.Prefix{approved}}, []netip.Prefix{{}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateRoutes(tc.routes, tc.policy); (err == nil) != tc.allow {
+				t.Fatalf("validateRoutes error = %v, want allowed = %v", err, tc.allow)
+			}
+		})
+	}
+}
+
+func TestValidInterfaceName(t *testing.T) {
+	for _, name := range []string{"masque0", "tunnel.1", "tunnel-2"} {
+		if !validInterfaceName(name) {
+			t.Errorf("validInterfaceName rejected %q", name)
+		}
+	}
+	for _, name := range []string{"", "all", "default", "tunnel/1", "tunnel:1", "long-interfacename", "tunnel 1", "tunnel\x00"} {
+		if validInterfaceName(name) {
+			t.Errorf("validInterfaceName accepted %q", name)
+		}
 	}
 }
 

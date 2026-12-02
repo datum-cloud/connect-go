@@ -49,20 +49,38 @@ func ExampleClient() {
 		log.Fatal(err)
 	}
 
+	policy := netconfig.RoutePolicy{
+		AllowedAddressPrefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")},
+		AllowedPrefixes:        []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/48")},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
+		var configured connect.Network
 		for ev := range client.Events() {
 			switch ev.State {
 			case connect.StateUp, connect.StateFallback:
-				if err := netconfig.Apply(name, ev.Network); err != nil {
+				if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 					log.Print(err)
+					cancel()
+					return
 				}
+				configured = ev.Network
 			case connect.StateDown:
+				if configured.Address.IsValid() {
+					if err := netconfig.Clear(name, configured); err != nil {
+						log.Print(err)
+						cancel()
+						return
+					}
+					configured = connect.Network{}
+				}
 				log.Printf("reconnecting: %v", ev.Err)
 			}
 		}
 	}()
 
-	err = client.Run(context.Background(), dev)
+	err = client.Run(ctx, dev)
 	switch {
 	case errors.Is(err, connect.ErrRevoked):
 		log.Fatal("sign in again: ", err)

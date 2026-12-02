@@ -17,7 +17,7 @@
 // after the flags, it waits for the tunnel, runs the command, and exits
 // with the command's status:
 //
-//	sudo -E go run ./examples/tunnel -authority 192.0.2.10 -vpc ns/net -- curl -sS http://[fd20::1]/
+//	go run -exec 'sudo -E' ./examples/tunnel -authority 192.0.2.10 -vpc ns/net -allow-address 2001:db8:2::/48 -allow-route 2001:db8:1::/48 -- curl -sS http://[2001:db8:1::1]/
 package main
 
 import (
@@ -25,9 +25,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"go.datum.net/connect-go"
@@ -54,6 +56,8 @@ func run() int {
 	fs := flag.NewFlagSet("tunnel", flag.ExitOnError)
 	f.Register(fs)
 	ifname := fs.String("tun", envOr("MASQUE_TUN", "masque0"), "TUN interface name ($MASQUE_TUN)")
+	allowedRoutes := fs.String("allow-route", envOr("MASQUE_ALLOWED_ROUTES", ""), "comma-separated IPv6 prefixes the provider may route ($MASQUE_ALLOWED_ROUTES)")
+	allowedAddresses := fs.String("allow-address", envOr("MASQUE_ALLOWED_ADDRESSES", ""), "comma-separated IPv6 prefixes the provider may assign an address from ($MASQUE_ALLOWED_ADDRESSES)")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: go run ./examples/tunnel [flags] [-- command [args...]]\n\n")
 		fs.PrintDefaults()
@@ -61,6 +65,11 @@ func run() int {
 	_ = fs.Parse(os.Args[1:])
 	command := fs.Args()
 
+	policy, err := routePolicy(*allowedRoutes, *allowedAddresses)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tunnel:", err)
+		return exitConfig
+	}
 	s, err := f.Settings()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
@@ -101,12 +110,24 @@ func run() int {
 	runErr := make(chan error, 1)
 	go func() { runErr <- client.Run(ctx, dev) }()
 
-	exitCode := 0
 	commandStarted := false
 	commandDone := make(chan int, 1)
+	var configuredNetwork connect.Network
+	stopTunnel := func() {
+		cancel()
+		if commandStarted {
+			<-commandDone
+		}
+		<-runErr
+	}
 	for {
 		select {
 		case err := <-runErr:
+			cancel()
+			code := 0
+			if commandStarted {
+				code = <-commandDone
+			}
 			switch {
 			case errors.Is(err, connect.ErrRevoked):
 				log.Error("stopped: the provider refused the credential", "err", err)
@@ -115,10 +136,7 @@ func run() int {
 				log.Error("stopped: another session took over the connector", "err", err)
 				return exitReplaced
 			}
-			if commandStarted {
-				return <-commandDone
-			}
-			return exitCode
+			return code
 		case code := <-commandDone:
 			cancel()
 			<-runErr
@@ -126,12 +144,12 @@ func run() int {
 		case ev := <-client.Events():
 			switch ev.State {
 			case connect.StateUp, connect.StateFallback:
-				if err := netconfig.Apply(name, ev.Network); err != nil {
+				if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 					log.Error("apply network", "err", err)
-					cancel()
-					exitCode = exitSetup
-					continue
+					stopTunnel()
+					return exitSetup
 				}
+				configuredNetwork = ev.Network
 				log.Info("network applied", "interface", name, "state", ev.State,
 					"transport", ev.Path.Transport, "address", ev.Network.Address, "routes", ev.Network.Routes)
 				if len(command) > 0 && !commandStarted {
@@ -139,6 +157,19 @@ func run() int {
 					go func() { commandDone <- runCommand(ctx, command) }()
 				}
 			case connect.StateDown:
+				if commandStarted {
+					log.Warn("tunnel down, stopping command", "err", ev.Err)
+					stopTunnel()
+					return exitSetup
+				}
+				if configuredNetwork.Address.IsValid() {
+					if err := netconfig.Clear(name, configuredNetwork); err != nil {
+						log.Error("clear network", "err", err)
+						stopTunnel()
+						return exitSetup
+					}
+					configuredNetwork = connect.Network{}
+				}
 				log.Warn("tunnel down, reconnecting", "err", ev.Err)
 			}
 		}
@@ -146,9 +177,7 @@ func run() int {
 }
 
 func runCommand(ctx context.Context, argv []string) int {
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	err := cmd.Run()
+	err := runChild(ctx, argv)
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
@@ -159,6 +188,44 @@ func runCommand(ctx context.Context, argv []string) int {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
 		return 127
 	}
+}
+
+func routePolicy(routes, addresses string) (netconfig.RoutePolicy, error) {
+	allowedAddresses, err := parsePrefixes("-allow-address", addresses)
+	if err != nil {
+		return netconfig.RoutePolicy{}, err
+	}
+	if len(allowedAddresses) == 0 {
+		return netconfig.RoutePolicy{}, errors.New("-allow-address or MASQUE_ALLOWED_ADDRESSES is required")
+	}
+	allowedRoutes, err := parsePrefixes("-allow-route", routes)
+	if err != nil {
+		return netconfig.RoutePolicy{}, err
+	}
+	policy := netconfig.RoutePolicy{AllowedAddressPrefixes: allowedAddresses}
+	for _, prefix := range allowedRoutes {
+		if prefix.Bits() == 0 {
+			policy.AllowDefaultRoute = true
+			continue
+		}
+		policy.AllowedPrefixes = append(policy.AllowedPrefixes, prefix)
+	}
+	return policy, nil
+}
+
+func parsePrefixes(flagName, list string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(list) == "" {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for _, value := range strings.Split(list, ",") {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err != nil || !prefix.Addr().Is6() || prefix.Addr().Is4In6() || prefix != prefix.Masked() {
+			return nil, fmt.Errorf("%s: %q must be a canonical IPv6 prefix", flagName, value)
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes, nil
 }
 
 func envOr(name, def string) string {
