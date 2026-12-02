@@ -64,8 +64,8 @@ func TestCapsuleRoundTrip(t *testing.T) {
 	if err != nil || len(ranges) != 1 {
 		t.Fatalf("ROUTE_ADVERTISEMENT = %v, %v", ranges, err)
 	}
-	if got := rangesToPrefixes(ranges); len(got) != 1 || got[0] != netip.MustParsePrefix("fd00:0:1::/64") {
-		t.Fatalf("routes = %v, want [fd00:0:1::/64]", got)
+	if got, err := rangesToPrefixes(ranges); err != nil || len(got) != 1 || got[0] != netip.MustParsePrefix("fd00:0:1::/64") {
+		t.Fatalf("routes = %v, %v, want [fd00:0:1::/64]", got, err)
 	}
 
 	if _, _, err := cr.next(); err != io.EOF {
@@ -78,6 +78,17 @@ func TestCapsuleTruncated(t *testing.T) {
 	cr := newCapsuleReader(bytes.NewReader(full[:len(full)-1]))
 	if _, _, err := cr.next(); err != io.ErrUnexpectedEOF {
 		t.Fatalf("truncated capsule = %v, want unexpected EOF", err)
+	}
+}
+
+func TestCapsuleRejectsOversizedControlValue(t *testing.T) {
+	for _, typ := range []uint64{capsuleAddressAssign, capsuleRouteAdvertisement} {
+		header := quicvarint.Append(nil, typ)
+		header = quicvarint.Append(header, maxCapsuleValue+1)
+		cr := newCapsuleReader(bytes.NewReader(header))
+		if _, _, err := cr.next(); err == nil || err == io.ErrUnexpectedEOF {
+			t.Errorf("capsule type %d: got %v, want size error before reading the value", typ, err)
+		}
 	}
 }
 

@@ -335,6 +335,9 @@ func (d *Driver) forward(ctx context.Context, first Session, pump *devicePump, t
 			if e.sess != cur.Load().sess {
 				continue // a session this loop already replaced
 			}
+			if errors.Is(e.err, errNetworkChanged) {
+				return e.err
+			}
 			if upgrading {
 				// The provider ends the HTTP/2 session as it admits
 				// the HTTP/3 one; wait briefly for the upgrade's outcome.

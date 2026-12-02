@@ -22,8 +22,8 @@ const (
 	capsuleRouteAdvertisement = 0x03
 )
 
-// maxCapsuleValue bounds a capsule value read into memory. Larger capsules
-// are skipped.
+// maxCapsuleValue bounds a capsule value read into memory. An oversized
+// assignment or advertisement ends the session.
 const maxCapsuleValue = 65535 + 16
 
 // capsuleReader reads capsules from a stream: Type (i), Length (i), Value.
@@ -35,8 +35,8 @@ func newCapsuleReader(r io.Reader) *capsuleReader {
 	return &capsuleReader{r: bufio.NewReaderSize(r, 64*1024)}
 }
 
-// next returns the next capsule's type and value. A value over
-// maxCapsuleValue is discarded and returned as nil.
+// next returns the next capsule's type and value. An oversized non-control
+// capsule is discarded and returned as nil.
 func (c *capsuleReader) next() (uint64, []byte, error) {
 	typ, err := quicvarint.Read(c.r)
 	if err != nil {
@@ -47,6 +47,9 @@ func (c *capsuleReader) next() (uint64, []byte, error) {
 		return 0, nil, eofIsUnexpected(err)
 	}
 	if length > maxCapsuleValue {
+		if typ == capsuleAddressAssign || typ == capsuleRouteAdvertisement {
+			return 0, nil, fmt.Errorf("masque: control capsule %d exceeds %d bytes", typ, maxCapsuleValue)
+		}
 		if _, err := io.CopyN(io.Discard, c.r, int64(length)); err != nil {
 			return 0, nil, eofIsUnexpected(err)
 		}
@@ -105,7 +108,7 @@ func parseAddressAssign(v []byte) ([]netip.Prefix, error) {
 		bits := int(rest[0])
 		v = rest[1:]
 		p := netip.PrefixFrom(addr, bits)
-		if !p.IsValid() {
+		if !p.IsValid() || p != p.Masked() {
 			return nil, fmt.Errorf("ADDRESS_ASSIGN: invalid prefix %s/%d", addr, bits)
 		}
 		out = append(out, p)

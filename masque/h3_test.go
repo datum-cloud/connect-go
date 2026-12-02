@@ -13,14 +13,19 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
+	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/yosida95/uritemplate/v3"
 
 	"go.datum.net/connect-go/masque"
 	"go.datum.net/connect-go/masque/masquetest"
@@ -31,18 +36,26 @@ import (
 // gets a value for every request the handler sees.
 func silentH3(t *testing.T) (masque.Config, <-chan struct{}) {
 	t.Helper()
+	release := make(chan struct{})
+	reached := make(chan struct{}, 4)
+	cfg := startH3(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		reached <- struct{}{}
+		<-release
+	}))
+	t.Cleanup(func() { close(release) })
+	cfg.DialTimeout = 500 * time.Millisecond
+	return cfg, reached
+}
+
+func startH3(t *testing.T, handler http.Handler) masque.Config {
+	t.Helper()
 	cert, roots := testCert(t)
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	release := make(chan struct{})
-	reached := make(chan struct{}, 4)
 	srv := &http3.Server{
-		Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-			reached <- struct{}{}
-			<-release
-		}),
+		Handler:         handler,
 		EnableDatagrams: true,
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -53,16 +66,14 @@ func silentH3(t *testing.T) (masque.Config, <-chan struct{}) {
 	}
 	go func() { _ = srv.Serve(udp) }()
 	t.Cleanup(func() {
-		close(release)
 		_ = srv.Close()
 		_ = udp.Close()
 	})
 	return masque.Config{
-		Authority:   udp.LocalAddr().String(),
-		RootCAs:     roots,
-		VPC:         "ns/vpc",
-		DialTimeout: 500 * time.Millisecond,
-	}, reached
+		Authority: udp.LocalAddr().String(),
+		RootCAs:   roots,
+		VPC:       "ns/vpc",
+	}
 }
 
 func TestH3DialTimeoutBoundsRequest(t *testing.T) {
@@ -94,6 +105,89 @@ func TestH3SessionOutlivesDialTimeout(t *testing.T) {
 	defer sess.Close()
 	time.Sleep(2 * cfg.DialTimeout)
 	pingSession(t, sess, 7)
+}
+
+func TestH3PacketShortBuffer(t *testing.T) {
+	p := masquetest.New(t, masquetest.Options{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sess, err := masque.Dial(ctx, p.Config(), masque.TransportH3, p.Token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	if n, err := sess.ReadPacket(make([]byte, 20)); n != 0 || !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("ReadPacket with a buffer shorter than the IPv6 header = %d, %v", n, err)
+	}
+	if _, err := sess.WritePacket(masquetest.EchoRequest(sess.Network().Address, workload, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sess.ReadPacket(make([]byte, 40)); n != 0 || !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("ReadPacket with a buffer shorter than the IPv6 packet = %d, %v", n, err)
+	}
+	pingSession(t, sess, 2)
+}
+
+func TestH3WithdrawalEndsSession(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		withdraw func(*connectip.Conn) error
+	}{
+		{"assignment", func(c *connectip.Conn) error { return c.AssignAddresses(nil) }},
+		{"route", func(c *connectip.Conn) error { return c.AdvertiseRoute(nil) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ready := make(chan *connectip.Conn, 1)
+			assigned := netip.MustParsePrefix("2001:db8:1::/96")
+			destination := netip.MustParseAddr("2001:db8:2::1")
+			cfg := startH3(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tmpl, err := uritemplate.New("https://" + r.Host + "/.well-known/masque/ip/*/*/")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				req, err := connectip.ParseProxyRequest(r, tmpl)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				c, err := (&connectip.Proxy{}).Proxy(w, req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.Close()
+				if err := c.AssignAddresses([]netip.Prefix{assigned}); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := c.AdvertiseRoute([]connectip.IPRoute{{StartIP: destination, EndIP: destination}}); err != nil {
+					t.Error(err)
+					return
+				}
+				ready <- c
+				_, _ = c.ReadPacket(make([]byte, masque.InnerMTU))
+			}))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			s, err := masque.Dial(ctx, cfg, masque.TransportH3, "test-credential")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			nw := s.Network()
+			if nw.Prefix != assigned || len(nw.Routes) != 1 || nw.Routes[0].Addr() != destination {
+				t.Fatalf("unexpected initial network: %v", nw)
+			}
+			if err := test.withdraw(<-ready); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.ReadPacket(make([]byte, masque.InnerMTU)); err == nil || !strings.Contains(err.Error(), "provider changed the tunnel") {
+				t.Fatalf("ReadPacket after withdrawal: %v", err)
+			}
+		})
+	}
 }
 
 // testCert makes a self-signed certificate for 127.0.0.1 and a pool that
