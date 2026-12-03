@@ -160,12 +160,14 @@ func run() (exitCode int) {
 		case ev := <-client.Events():
 			switch ev.State {
 			case connect.StateUp, connect.StateFallback:
+				// Record the network first, so the deferred Clear also removes
+				// what a failed apply left behind.
+				configuredNetwork = ev.Network
 				if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 					log.Error("apply network", "err", err)
 					stopTunnel()
 					return exitSetup
 				}
-				configuredNetwork = ev.Network
 				log.Info("network applied", "interface", name, "state", ev.State,
 					"transport", ev.Path.Transport, "address", ev.Network.Address, "routes", ev.Network.Routes)
 				if len(command) > 0 && !commandStarted {
@@ -181,6 +183,7 @@ func run() (exitCode int) {
 				if configuredNetwork.Address.IsValid() {
 					if err := netconfig.Clear(name, configuredNetwork); err != nil {
 						log.Error("clear network", "err", err)
+						configuredNetwork = connect.Network{} // already tried; don't clear again on exit
 						stopTunnel()
 						return exitSetup
 					}
