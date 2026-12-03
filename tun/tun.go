@@ -4,7 +4,7 @@
 
 // Package tun opens a connect.Device backed by a TUN interface, using
 // wireguard-go's tun package (MIT). The device is wireguard-go's own
-// tun.Device, so every driver can use it as is.
+// tun.Device, so a connect.Client can use it as is.
 //
 // Create works wherever wireguard-go supports TUN interfaces: Linux, macOS
 // (utun), Windows (Wintun), FreeBSD and OpenBSD. FromFD is not available on

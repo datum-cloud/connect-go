@@ -23,12 +23,10 @@ func Example() {
 		toFlow   func(packet []byte) // gives a packet back to the platform
 	)
 
-	driver, err := masque.New(masque.Config{Authority: "masque.example.net", VPC: "tenant-ns/prod"})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer driver.Close() // after Run returns; it releases the device reader
-	client, err := connect.New(connect.Config{Driver: driver, Credential: credential.Env("MASQUE_TOKEN")})
+	client, err := connect.New(connect.Config{
+		MASQUE:     masque.Config{Authority: "masque.example.net", VPC: "tenant-ns/prod"},
+		Credential: credential.Env("MASQUE_TOKEN"),
+	})
 	if err != nil {
 		log.Fatal(err)
 	}

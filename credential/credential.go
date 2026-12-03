@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Package credential provides protocol-neutral connect.CredentialSource
-// implementations. Protocol-specific formats, such as the MASQUE grant
-// JSON, live with their driver.
+// Package credential provides connect.CredentialSource implementations
+// that supply a bearer token. The MASQUE grant JSON sources, GrantFile and
+// GrantEnv, live in the masque package.
 package credential
 
 import (
@@ -50,8 +50,8 @@ func (e Env) Credential(context.Context) (connect.Credential, error) {
 	return bearer(v)
 }
 
-// Func adapts a function to a connect.CredentialSource, for credentials of
-// any type, such as a key pair from the OS keychain.
+// Func adapts a function to a connect.CredentialSource, for a bearer token
+// that application code supplies, such as one from the OS keychain.
 type Func func(ctx context.Context) (connect.Credential, error)
 
 // Credential implements connect.CredentialSource.

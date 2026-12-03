@@ -23,19 +23,13 @@ import (
 // interface every time the tunnel comes up.
 func ExampleClient() {
 	allowedAssignments := []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")}
-	driver, err := masque.New(masque.Config{
-		Authority:        "masque.example.net",
-		VPC:              "tenant-namespace/vpc",
-		AssignmentPolicy: &masque.AssignmentPolicy{AllowedPrefixes: allowedAssignments},
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-	// Close stops the driver's device reader. Deferred calls run after Run
-	// returns, as Close requires.
-	defer driver.Close()
 	client, err := connect.New(connect.Config{
-		Driver:     driver,
+		MASQUE: masque.Config{
+			Authority: "masque.example.net",
+			VPC:       "example-namespace/example-vpc",
+			// Accept only an assignment inside the VPC's own prefix.
+			AssignmentPolicy: &masque.AssignmentPolicy{AllowedPrefixes: allowedAssignments},
+		},
 		Credential: masque.GrantFile("grant.json"), // reread on every attempt
 	})
 	if err != nil {
@@ -91,57 +85,28 @@ func ExampleClient() {
 	}
 }
 
-// oneShotDriver is a minimal Driver: it reports a network, counts one
-// packet, and ends the way a remote end ends a replaced session.
-type oneShotDriver struct{}
-
-func (oneShotDriver) Run(_ context.Context, _ connect.Device, cred connect.Credential, r connect.Reporter) error {
-	if _, ok := cred.(connect.BearerToken); !ok {
-		return fmt.Errorf("want a bearer token, got %T", cred)
-	}
-	r.Up(connect.Network{
-		Prefix:  netip.MustParsePrefix("fd00:0:1::/96"),
-		Address: netip.MustParseAddr("fd00:0:1::1"),
-		MTU:     1280,
-	}, connect.Path{Transport: "example"})
-	r.Sent(1280)
-	return connect.ErrReplaced
-}
-
-// ExampleDriver shows the contract between a Driver and the Client: the
-// driver reports what it was assigned and what it forwarded, and its error
-// decides what the Client does next.
-func ExampleDriver() {
-	client, err := connect.New(connect.Config{
-		Driver:     oneShotDriver{},
+// ExampleNew shows that New checks the whole configuration up front: every
+// problem it finds is an ErrInvalidConfig, which no retry will fix.
+func ExampleNew() {
+	_, err := connect.New(connect.Config{
+		MASQUE:     masque.Config{Authority: "masque.example.net", VPC: "no-namespace"},
 		Credential: credential.Static("token"),
 	})
-	if err != nil {
-		log.Fatal(err)
-	}
+	fmt.Println("invalid:", errors.Is(err, connect.ErrInvalidConfig))
 
-	err = client.Run(context.Background(), nil) // this driver needs no device
-	fmt.Println("replaced:", errors.Is(err, connect.ErrReplaced))
+	_, err = connect.New(connect.Config{
+		MASQUE: masque.Config{Authority: "masque.example.net", VPC: "example-namespace/example-vpc"},
+	})
+	fmt.Println("invalid:", errors.Is(err, connect.ErrInvalidConfig))
 
-drain:
-	for {
-		select {
-		case ev := <-client.Events():
-			if ev.Network.Address.IsValid() {
-				fmt.Println(ev.State, ev.Network.Address)
-			} else {
-				fmt.Println(ev.State)
-			}
-		default:
-			break drain
-		}
-	}
-	fmt.Println("bytes sent:", client.Stats().BytesOut)
+	client, err := connect.New(connect.Config{
+		MASQUE:     masque.Config{Authority: "masque.example.net", VPC: "example-namespace/example-vpc"},
+		Credential: credential.Static("token"),
+	})
+	fmt.Println("created:", client != nil && err == nil)
 
 	// Output:
-	// replaced: true
-	// connecting
-	// up fd00:0:1::1
-	// replaced
-	// bytes sent: 1280
+	// invalid: true
+	// invalid: true
+	// created: true
 }

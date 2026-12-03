@@ -17,7 +17,6 @@ import (
 
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/credential"
-	"go.datum.net/connect-go/masque"
 	"go.datum.net/connect-go/masque/masquetest"
 	"go.datum.net/connect-go/packetio"
 )
@@ -33,7 +32,6 @@ const echoID = 7
 // harness runs one Client with a packet I/O device against a provider.
 type harness struct {
 	client *connect.Client
-	driver *masque.Driver
 	cancel context.CancelFunc
 	done   chan error
 
@@ -45,12 +43,8 @@ type harness struct {
 // start runs a Client over dev until the test ends or stop is called.
 func start(t *testing.T, p *masquetest.Provider, dev *packetio.Device, src connect.CredentialSource) *harness {
 	t.Helper()
-	driver, err := masque.New(p.Config())
-	if err != nil {
-		t.Fatal(err)
-	}
 	client, err := connect.New(connect.Config{
-		Driver:     driver,
+		MASQUE:     p.Config(),
 		Credential: src,
 		Backoff:    connect.Backoff{Initial: 10 * time.Millisecond, Max: 50 * time.Millisecond},
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -59,7 +53,7 @@ func start(t *testing.T, p *masquetest.Provider, dev *packetio.Device, src conne
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h := &harness{client: client, driver: driver, cancel: cancel, done: make(chan error, 1), notify: make(chan struct{}, 1)}
+	h := &harness{client: client, cancel: cancel, done: make(chan error, 1), notify: make(chan struct{}, 1)}
 	go func() {
 		for {
 			select {
@@ -81,8 +75,8 @@ func start(t *testing.T, p *masquetest.Provider, dev *packetio.Device, src conne
 	return h
 }
 
-// stop stops the client, waits for Run to return, then closes the driver,
-// as the masque.Driver documentation requires. It returns Run's result.
+// stop stops the client and waits for Run to return, which releases the
+// device reader. It returns Run's result.
 func (h *harness) stop(t *testing.T) error {
 	t.Helper()
 	h.cancel()
@@ -93,7 +87,6 @@ func (h *harness) stop(t *testing.T) error {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run didn't return promptly after the client was stopped")
 	}
-	_ = h.driver.Close()
 	return err
 }
 

@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 	"go.datum.net/connect-go/packetio"
 )
 
@@ -45,8 +45,8 @@ func result(t *testing.T, done <-chan error) error {
 	}
 }
 
-// currentPump is the Driver's pump, or nil.
-func (d *Driver) currentPump() *devicePump {
+// currentPump is the driver's pump, or nil.
+func (d *driver) currentPump() *devicePump {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.pump
@@ -153,6 +153,58 @@ func TestNonComparableDeviceIsANewDeviceEachRun(t *testing.T) {
 	case <-old.stopped:
 	default:
 		t.Error("the replaced pump wasn't stopped")
+	}
+	second.Close()
+	result(t, done)
+}
+
+// TestReleaseStopsPumpAndKeepsDriver checks what the Client relies on when
+// its Run returns: Release stops the device reader, leaves the device open,
+// and a later Run starts a new reader on the same driver.
+func TestReleaseStopsPumpAndKeepsDriver(t *testing.T) {
+	first, second := newFakeSession(TransportH3), newFakeSession(TransportH3)
+	s := &script{steps: []func(Transport) (Session, error){returns(first, nil), returns(second, nil)}}
+	d := newTestDriver(t, Config{}, s)
+	dev, rec := newFakeDevice(), newRecorder()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := runDriver(ctx, d, dev, rec)
+	rec.waitUp(t)
+	old := d.currentPump()
+	cancel()
+	result(t, done)
+
+	d.Release()
+	if d.currentPump() != nil {
+		t.Error("Release kept the pump")
+	}
+	select {
+	case <-old.stopped:
+	default:
+		t.Error("Release didn't stop the pump")
+	}
+	select {
+	case <-dev.closed:
+		t.Fatal("Release closed the device")
+	default:
+	}
+	// The stopped reader is still in a Read; the packet ends it, and the
+	// stopped pump hands nothing over.
+	dev.send(packet("fd00:0:1::1", 1))
+	select {
+	case <-old.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the released pump's reader didn't exit after its Read returned")
+	}
+
+	done = runDriver(t.Context(), d, dev, rec)
+	rec.waitUp(t)
+	if p := d.currentPump(); p == nil || p == old {
+		t.Error("Run after Release didn't start a new reader")
+	}
+	dev.send(packet("fd00:0:1::1", 2))
+	if got := second.sent(t); got[40] != 2 {
+		t.Errorf("session after Release got %v, want the new packet", got)
 	}
 	second.Close()
 	result(t, done)

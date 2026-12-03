@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 // grantCases are the grant forms of the contract's Grant section. Each one

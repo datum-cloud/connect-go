@@ -12,18 +12,18 @@ import (
 	"go.datum.net/connect-go/credential"
 )
 
-// ExampleFunc supplies a credential of any type, here a WireGuard key pair
-// that an app would load from the OS keychain.
+// ExampleFunc asks application code for the bearer token, here one an app
+// would load from the OS keychain.
 func ExampleFunc() {
 	src := credential.Func(func(context.Context) (connect.Credential, error) {
-		return connect.KeyPair{Public: [32]byte{1, 2, 3}}, nil
+		return connect.BearerToken("token-from-keychain"), nil
 	})
 	cred, err := src.Credential(context.Background())
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	_, isKeyPair := cred.(connect.KeyPair)
-	fmt.Println("key pair:", isKeyPair)
-	// Output: key pair: true
+	_, isBearer := cred.(connect.BearerToken)
+	fmt.Println("bearer token:", isBearer)
+	// Output: bearer token: true
 }

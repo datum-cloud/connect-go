@@ -23,7 +23,7 @@ import (
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv6"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 var (

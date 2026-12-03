@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package masquetest runs an in-process MASQUE CONNECT-IP provider for
-// tests, so the masque driver and anything built on it can be tested end to
+// tests, so a connect.Client and anything built on it can be tested end to
 // end without a real provider.
 //
 // A [Provider] serves CONNECT-IP over HTTP/3 with HTTP Datagrams and over

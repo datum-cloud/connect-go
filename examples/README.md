@@ -4,7 +4,7 @@ Two complete programs that show how to build a client with the `go.datum.net/con
 
 | Example | What it shows | Needs |
 |---------|---------------|-------|
-| [tunnel](tunnel/main.go) | A VPN-style client that creates a TUN device and applies each network with `netconfig.ApplyWithPolicy`. It can run one command once the tunnel is up. | Linux, root (or `CAP_NET_ADMIN`), `/dev/net/tun` |
+| [tunnel](tunnel/main.go) | A VPN-style client, the shape datum-connect takes: `connect.New` for the client, built from a `masque.Config`, `tun.Create` for the device, an `Events` loop that applies each network with `netconfig.ApplyWithPolicy`, and the errors that end `Run`. It can run one command once the tunnel is up | Linux, root (or `CAP_NET_ADMIN`), `/dev/net/tun` |
 | [probe](probe/main.go) | One MASQUE session without a client or TUN: `masque.Dial` on each transport, then ICMPv6 echo requests through `Session.WritePacket` and replies from `Session.ReadPacket`. The quickest check of a provider and a credential | No root and no TUN interface |
 
 [internal/cli](internal/cli/cli.go) holds the flags both share. It is example code, not part of the SDK's API.
@@ -38,7 +38,6 @@ Every flag also reads an environment variable.
 | `-endpoint`        | `MASQUE_ENDPOINT`        | `host:port` to dial. Default: the authority on port 443                                                                                                   |
 | `-server-name`     | `MASQUE_SERVER_NAME`     | TLS name to verify. Default: the authority's host                                                                                                         |
 | `-ca`              | `MASQUE_CA_FILE`         | PEM of the CA that signs the provider's certificate. Default: system roots                                                                                |
-| `-insecure`        | `MASQUE_INSECURE=true`   | Skip certificate verification. Testing only                                                                                                               |
 | `-vpc`             | `MASQUE_VPC`             | `Galactic-VPC` selector, `namespace/name`. Default: the `vpc` field of the grant JSON, so it's needed only for a bare credential or to override the grant |
 | `-credential-file` | `MASQUE_CREDENTIAL_FILE` | File with the credential, or the JSON `grant create` prints                                                                                               |
 |                    | `MASQUE_CREDENTIAL`      | The credential or grant JSON, when there's no file                                                                                                        |

@@ -7,7 +7,7 @@
 
 `go.datum.net/connect-go` is a Go library for connecting an application or a device to a Datum Galactic VPC (gVPC) from outside Datum's platform. A program that uses it can reach the gVPC's workloads, such as a compute instance's IPv6 address, as if it ran inside the VPC.
 
-The library keeps a tunnel up and reports the network the provider assigns. It changes nothing on the host unless you ask it to. MASQUE CONNECT-IP ([RFC 9484](https://datatracker.ietf.org/doc/rfc9484/)) is its first tunnel protocol; WireGuard and IPsec drivers are planned.
+The library keeps a MASQUE CONNECT-IP ([RFC 9484](https://datatracker.ietf.org/doc/rfc9484/)) tunnel up, authenticated with a bearer token, and reports the network the provider assigns. It changes nothing on the host unless you ask it to.
 
 This repository contains only the library. It builds no binaries; applications such as datum-connect build on it in their own repositories, and [examples/](examples) shows how.
 
@@ -43,33 +43,29 @@ import (
 
 ## Use it
 
-Build a driver for the tunnel protocol, a client around the driver, and a device for the packets. Then run the client, and apply the network it reports each time the tunnel comes up.
+Create a client from its MASQUE configuration and a credential source, and a device for the packets. Then run the client, and apply the network it reports each time the tunnel comes up.
 
 ```go
-allowedAssignments := []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")}
-driver, err := masque.New(masque.Config{
-	Authority:        "masque.example.net", // the provider's :authority, exactly as it expects it
-	VPC:              "tenant-namespace/vpc",
-	AssignmentPolicy: &masque.AssignmentPolicy{AllowedPrefixes: allowedAssignments},
-})
-if err != nil {
-	return err
-}
-defer driver.Close() // stops the device reader; call it after Run returns
-
 client, err := connect.New(connect.Config{
-	Driver:     driver,
+	MASQUE: masque.Config{
+		Authority: "masque.example.net", // the provider's :authority, exactly as it expects it
+		VPC:       "example-namespace/example-vpc",
+		// Accept only an assignment inside the VPC's own prefix.
+		AssignmentPolicy: &masque.AssignmentPolicy{
+			AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")},
+		},
+	},
 	Credential: masque.GrantFile("grant.json"), // reread on every attempt, so rotation works
 })
 if err != nil {
-	return err
+	return err // wraps connect.ErrInvalidConfig: fix the configuration, don't retry
 }
 
 dev, err := tun.Create("masque0", masque.InnerMTU) // Linux needs CAP_NET_ADMIN
 if err != nil {
 	return err
 }
-defer dev.Close()
+defer dev.Close() // Run leaves the device open; close it after Run returns
 name, _ := dev.Name()
 policy := netconfig.RoutePolicy{
 	AllowedAddressPrefixes: allowedAssignments,
@@ -122,9 +118,9 @@ What the client gives you:
 
 | Package | What it does |
 |---------|--------------|
-| [`connect-go`](doc.go) (package `connect`) | The protocol-neutral core: `Client`, the `Driver` and `Reporter` interfaces, `Device`, typed credentials (`BearerToken`, `KeyPair`, `Certificate`), `Network`, states, events and errors. Makes no OS calls |
-| [`connect-go/masque`](masque/doc.go) | The MASQUE CONNECT-IP driver: HTTP/3, falling back to HTTP/2 and moving back to HTTP/3 without a reconnect. `Dial` opens one session without a client; `GrantFile` and `GrantEnv` read the grant authority's credential JSON |
-| [`connect-go/credential`](credential/credential.go) | Credential sources that work with any driver: `Static`, `File` (reread on every attempt), `Env` and `Func` |
+| [`connect-go`](doc.go) (package `connect`) | The client: `Client`, created by `New` from a `Config`, `Device`, the `BearerToken` credential, `Network`, states, events and errors. Makes no OS calls |
+| [`connect-go/masque`](masque/doc.go) | The MASQUE CONNECT-IP tunnel's `Config`: HTTP/3, falling back to HTTP/2 and moving back to HTTP/3 without a reconnect. `Dial` opens one session without a client; `GrantFile` and `GrantEnv` read the grant authority's credential JSON |
+| [`connect-go/credential`](credential/credential.go) | Bearer token sources: `Static`, `File` (reread on every attempt), `Env` and `Func` |
 | [`connect-go/tun`](tun/tun.go) | Opens a `Device` on a TUN interface (`Create`), or on a descriptor that an OS VPN framework hands over (`FromFD`) |
 | [`connect-go/packetio`](packetio/packetio.go) | A `Device` without an interface: the application hands packets in with `SendPacket` and takes them out with `ReceivePacket`, as a mobile VPN extension with a packet flow needs |
 | [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
@@ -132,20 +128,21 @@ What the client gives you:
 
 ## How a MASQUE connection works
 
-1. The driver dials the provider over HTTP/3 (QUIC on UDP port 443). If that fails, or the provider refuses HTTP/3 with a 503, it uses HTTP/2 over TLS on TCP port 443.
+1. The client dials the provider over HTTP/3 (QUIC on UDP port 443). If that fails, or the provider refuses HTTP/3 with a 503, it uses HTTP/2 over TLS on TCP port 443.
 2. It sends an Extended CONNECT for `https://<authority>/.well-known/masque/ip/*/*/` with `Authorization: Bearer <credential>` and `Galactic-VPC: <namespace>/<name>`.
 3. The provider checks the grant, assigns the connector a /96 prefix, and lists the destinations the connector may reach.
-4. The driver reports these as a `connect.Network`: the first address of the /96, the routes, and an inner MTU of 1280 bytes. It then moves packets both ways between the tunnel and the device.
-5. On HTTP/2, the driver tries HTTP/3 again after `masque.Config.H3Retry` (30 seconds by default, doubling after each failure, up to 15 minutes). Once the provider admits HTTP/3, the driver moves the tunnel onto it without a reconnect.
+4. The client reports these as a `connect.Network`: the first address of the /96, the routes, and an inner MTU of 1280 bytes. It then moves packets both ways between the tunnel and the device.
+5. On HTTP/2, the client tries HTTP/3 again after `masque.Config.H3Retry` (30 seconds by default, doubling after each failure, up to 15 minutes). Once the provider admits HTTP/3, the client moves the tunnel onto it without a reconnect.
+
+The client always uses TLS 1.3 or later and verifies the provider's certificate, against the system roots or `masque.Config.RootCAs`. Tests against a provider with a throwaway certificate can call `masque.Config.InsecureSkipVerifyForTesting`, which nothing else should use.
 
 ## Known limits
 
 - **Platforms.** Every package builds on Linux, macOS and Windows. Only Linux is fully supported: `netconfig.Apply` returns `errors.ErrUnsupported` on other platforms, and so does `tun.FromFD` on Windows. Network configuration on macOS (utun, NetworkExtension) and a userspace network stack for embedding come later.
-- **One protocol.** MASQUE is the only driver. WireGuard and IPsec drivers, and falling back from one protocol to another, come later.
 - **Configured by hand.** There is no connection profile from Datum's API yet. You set the endpoint, VPC and credential in `masque.Config` and the credential source.
 - **IPv6 only, one VPC, no DNS.** The provider carries IPv6 only, so IPv4-only workloads are unreachable. A client joins one VPC. Dial workloads by address.
 - **Moving back to HTTP/3 opens a new session.** The provider ends the HTTP/2 session as it admits the HTTP/3 one, so packets in flight during the swap can be lost. If the provider admits HTTP/3 and then refuses it with a 503 because its MTU probe failed, the tunnel reconnects.
-- **Replaced sessions look like dropped ones.** The provider can't yet say why it closed a session, so when another client takes over the connector, this client reconnects. The MASQUE driver doesn't report `ErrReplaced` until the provider can. While the provider replaces a session it answers HTTP/3 with a 503, which the driver treats as HTTP/3 being refused, so the new session can start on HTTP/2 and move back to HTTP/3 only after `H3Retry`.
+- **Replaced sessions look like dropped ones.** The provider can't yet say why it closed a session, so when another client takes over the connector, this client reconnects. The client doesn't report `ErrReplaced` until the provider can. While the provider replaces a session it answers HTTP/3 with a 503, which the client treats as HTTP/3 being refused, so the new session can start on HTTP/2 and move back to HTTP/3 only after `H3Retry`.
 
 ## Develop
 

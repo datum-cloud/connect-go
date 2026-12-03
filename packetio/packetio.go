@@ -35,7 +35,7 @@ import (
 
 	wgtun "golang.zx2c4.com/wireguard/tun"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 // MaxPacketSize is the largest packet a Device carries, in bytes.

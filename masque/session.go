@@ -13,7 +13,7 @@ import (
 	"slices"
 	"time"
 
-	"go.datum.net/connect-go"
+	connect "go.datum.net/connect-go/internal/core"
 )
 
 // Session is one open CONNECT-IP tunnel.
@@ -74,9 +74,9 @@ const (
 )
 
 // Dial opens one session over transport, which must be TransportH3 or
-// TransportH2, with token as the bearer credential. Most callers use
-// [Driver] through a connect.Client, which adds fallback, credential
-// refresh and reconnects.
+// TransportH2, with token as the bearer credential. Most callers use a
+// connect.Client instead, which adds fallback, credential refresh and
+// reconnects. A configuration error wraps connect.ErrInvalidConfig.
 //
 // Dial rejects advertisements with more than 1024 address ranges or
 // advertisements whose ranges expand to more than 1024 IPv6 prefixes.
