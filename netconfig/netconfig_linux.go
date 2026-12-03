@@ -329,7 +329,7 @@ func planRoutes(routes []netlink.Route, index int, want []netip.Prefix) (map[net
 		previous, wanted := keep[prefix]
 		switch {
 		case wanted && (!owned || previous.LinkIndex != 0):
-			return nil, nil, fmt.Errorf("netconfig: destination %s already has a route in the main table", prefix)
+			return nil, nil, fmt.Errorf("netconfig: destination %s already has a route in the main table; routes left by an older SDK version are cleared by recreating the interface", prefix)
 		case wanted:
 			keep[prefix] = r
 		case owned:
