@@ -26,11 +26,28 @@ type Session interface {
 	WritePacket(b []byte) (icmp []byte, err error)
 	// Network is the assignment the provider made for this session. A
 	// change to the provider's address assignment or routes ends the session.
+	// When the provider's first routes arrive after Dial has returned, they
+	// are added once, and a later call returns them.
 	Network() connect.Network
 	// Transport is how this session reached the provider.
 	Transport() Transport
 	// Close ends the session.
 	Close() error
+}
+
+// networkUpdater is a Session that can add its first routes after Dial
+// returned. networkUpdates closes when it does.
+type networkUpdater interface {
+	networkUpdates() <-chan struct{}
+}
+
+// networkUpdates returns the channel that closes when s adds late routes to
+// its network, or nil when s never does.
+func networkUpdates(s Session) <-chan struct{} {
+	if u, ok := s.(networkUpdater); ok {
+		return u.networkUpdates()
+	}
+	return nil
 }
 
 // StatusError is a request the provider refused.

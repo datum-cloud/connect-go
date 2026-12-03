@@ -69,6 +69,9 @@ type Options struct {
 	Prefix netip.Prefix
 	// Routes are the destinations it advertises.
 	Routes []netip.Prefix
+	// RouteDelay holds the route advertisement back this long after the
+	// address assignment, while the session forwards packets.
+	RouteDelay time.Duration
 	// DisableHTTP3 leaves the UDP port unanswered, as if UDP were blocked,
 	// so only HTTP/2 works.
 	DisableHTTP3 bool
@@ -95,6 +98,24 @@ type Provider struct {
 	current  *session
 	admitted []string
 	h2Conns  map[net.Conn]struct{}
+}
+
+// delayed runs advertise now, or after RouteDelay in the background, where a
+// failure is ignored: the session's own reads and writes see the same end.
+func (p *Provider) delayed(ctx context.Context, advertise func() error) error {
+	if p.opts.RouteDelay <= 0 {
+		return advertise()
+	}
+	go func() {
+		t := time.NewTimer(p.opts.RouteDelay)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			_ = advertise()
+		case <-ctx.Done():
+		}
+	}()
+	return nil
 }
 
 // session is one admitted CONNECT-IP request.
@@ -328,7 +349,8 @@ func (p *Provider) serveH3(w http.ResponseWriter, r *http.Request) {
 	for _, rt := range p.opts.Routes {
 		routes = append(routes, connectip.IPRoute{StartIP: rt.Masked().Addr(), EndIP: lastAddr(rt)})
 	}
-	if err := conn.AdvertiseRoute(routes); err != nil {
+	advertise := func() error { return conn.AdvertiseRoute(routes) }
+	if p.delayed(r.Context(), advertise) != nil {
 		return
 	}
 	buf := make([]byte, 65535)
@@ -428,7 +450,10 @@ func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 	s := p.register("h2", cancel, write)
 	defer p.unregister(s)
 
-	if write(addressAssignCapsule(p.opts.Prefix)) != nil || write(routeAdvertisementCapsule(p.opts.Routes)) != nil {
+	if write(addressAssignCapsule(p.opts.Prefix)) != nil {
+		return
+	}
+	if p.delayed(ctx, func() error { return write(routeAdvertisementCapsule(p.opts.Routes)) }) != nil {
 		return
 	}
 

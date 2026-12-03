@@ -317,6 +317,46 @@ func TestFallbackToHTTP2(t *testing.T) {
 	}
 }
 
+// Routes the provider advertises after the route grace period reach the
+// caller in a second Up event on the same session, and traffic to them
+// flows without a reconnect.
+func TestLateRoutesReachTheCaller(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  masquetest.Options
+		state connect.State
+	}{
+		{"HTTP/3", masquetest.Options{}, connect.StateUp},
+		{"HTTP/2", masquetest.Options{DisableHTTP3: true}, connect.StateFallback},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.opts.RouteDelay = 3 * time.Second // past the 2s route grace period
+			p := masquetest.New(t, tt.opts)
+			cfg := p.Config()
+			cfg.H3Retry = -1
+			h := start(t, cfg, credential.Static(p.Token()))
+
+			first, next := h.wait(t, 0, isState(tt.state))
+			if len(first.Network.Routes) != 0 {
+				t.Fatalf("first %s event has routes %v, want none before the advertisement", tt.state, first.Network.Routes)
+			}
+			late, _ := h.wait(t, next, isState(tt.state))
+			if !slices.Equal(late.Network.Routes, masquetest.DefaultRoutes) {
+				t.Fatalf("second %s event has routes %v, want %v", tt.state, late.Network.Routes, masquetest.DefaultRoutes)
+			}
+			if late.Network.Address != first.Network.Address {
+				t.Errorf("address changed from %s to %s", first.Network.Address, late.Network.Address)
+			}
+			h.ping(t, late.Network.Address, 1)
+			if s := h.client.Stats(); s.Reconnects != 0 {
+				t.Errorf("Reconnects = %d, want 0: late routes must not end the session", s.Reconnects)
+			}
+		})
+	}
+}
+
 func TestProviderSeesMoveBackToHTTP3(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
 	p.RefuseHTTP3(http.StatusServiceUnavailable)

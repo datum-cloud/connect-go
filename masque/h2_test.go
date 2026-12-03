@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -317,12 +318,12 @@ func reply(b []byte) []byte {
 // none, and treats the first advertisement that arrives later as the initial
 // one rather than as a change.
 func TestH2FirstRoutesAfterGraceAreInitial(t *testing.T) {
-	s := &h2Session{done: make(chan struct{}), haveRt: make(chan struct{})}
+	s := &h2Session{done: make(chan struct{}), haveRt: make(chan struct{}), lateRoutes: make(chan struct{})}
 	if err := s.finishNetwork(t.Context()); err != nil {
 		t.Fatalf("finishNetwork after the grace period: %v", err)
 	}
-	if len(s.network.Routes) != 0 {
-		t.Fatalf("network has %d routes before any advertisement, want 0", len(s.network.Routes))
+	if got := s.Network().Routes; len(got) != 0 {
+		t.Fatalf("network has %d routes before any advertisement, want 0", len(got))
 	}
 	ranges := []ipRange{{start: netip.MustParseAddr("fd20::"), end: netip.MustParseAddr("fd20::ffff")}}
 	if err := s.acceptRoutes(ranges); err != nil {
@@ -330,6 +331,14 @@ func TestH2FirstRoutesAfterGraceAreInitial(t *testing.T) {
 	}
 	if len(s.ranges) != 1 {
 		t.Errorf("recorded %d ranges, want 1", len(s.ranges))
+	}
+	if got, want := s.Network().Routes, []netip.Prefix{netip.MustParsePrefix("fd20::/112")}; !slices.Equal(got, want) {
+		t.Errorf("network routes = %v, want %v", got, want)
+	}
+	select {
+	case <-networkUpdates(s):
+	default:
+		t.Error("late routes did not announce a network update")
 	}
 	if err := s.acceptRoutes(ranges); err != nil {
 		t.Errorf("repeated advertisement: %v", err)

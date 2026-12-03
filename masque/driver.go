@@ -143,9 +143,10 @@ func (d *Driver) Run(ctx context.Context, dev connect.Device, cred connect.Crede
 	if sess.Transport() == TransportH3 {
 		d.h3Up()
 	}
-	r.Up(sess.Network(), connect.Path{Transport: string(sess.Transport()), Fallback: fallback})
+	path := connect.Path{Transport: string(sess.Transport()), Fallback: fallback}
+	r.Up(sess.Network(), path)
 	moveBack := fallback && d.cfg.Transport == TransportAuto && d.cfg.H3Retry > 0
-	return d.forward(ctx, sess, pump, string(token), moveBack, r)
+	return d.forward(ctx, sess, path, pump, string(token), moveBack, r)
 }
 
 // connect opens a session on the first transport that admits it. fallback
@@ -270,7 +271,11 @@ func credentialRefused(err error) bool {
 // fails, ctx ends, or the device fails. With moveBack it tries HTTP/3 on a
 // timer and, once a session is admitted, moves the packet loop onto it. It
 // returns once every goroutine it started has stopped.
-func (d *Driver) forward(ctx context.Context, first Session, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
+//
+// When the current session adds routes that arrived after it was reported,
+// forward reports Up again with the session's network and path, so the
+// caller can install them.
+func (d *Driver) forward(ctx context.Context, first Session, path connect.Path, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var cur atomic.Pointer[active]
 	cur.Store(&active{sess: first, prefix: first.Network().Prefix})
@@ -309,6 +314,7 @@ func (d *Driver) forward(ctx context.Context, first Session, pump *devicePump, t
 		pending   error // the HTTP/2 session ended while an upgrade ran
 		missed    error // the last upgrade failed, at missedAt
 		missedAt  time.Time
+		updates   = networkUpdates(first) // closes when the current session adds late routes
 	)
 	defer func() {
 		if grace != nil {
@@ -357,6 +363,12 @@ func (d *Driver) forward(ctx context.Context, first Session, pump *devicePump, t
 				return fmt.Errorf("masque: moving back to HTTP/3 failed after the provider ended the HTTP/2 session: %w (HTTP/3: %w)", e.err, missed)
 			}
 			return e.err
+
+		case <-updates:
+			updates = nil // a session adds late routes at most once
+			sess := cur.Load().sess
+			log.Info("provider advertised routes after the session came up", "routes", sess.Network().Routes)
+			r.Up(sess.Network(), path)
 
 		case <-graceC:
 			// Returning cancels the attempt, and waits for it.
@@ -410,8 +422,10 @@ func (d *Driver) forward(ctx context.Context, first Session, pump *devicePump, t
 			read(u.sess)
 			_ = old.sess.Close()
 			pending = nil
+			updates = networkUpdates(u.sess)
+			path = connect.Path{Transport: string(u.sess.Transport())}
 			log.Info("moved back to HTTP/3 without a reconnect")
-			r.Up(u.sess.Network(), connect.Path{Transport: string(u.sess.Transport())})
+			r.Up(u.sess.Network(), path)
 		}
 	}
 }

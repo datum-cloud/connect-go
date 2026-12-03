@@ -30,11 +30,13 @@ type h3Session struct {
 	qconn   *quic.Conn
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
-	network connect.Network
+	network connect.Network // Routes is guarded by rmu once the session is dialed
 
 	rmu        sync.RWMutex
 	ranges     []ipRange
-	routesSeen bool // whether the provider has advertised routes yet
+	routesSeen bool          // whether the provider has advertised routes yet
+	reported   bool          // the network was fixed after the route grace period
+	lateRoutes chan struct{} // closed when routes arrive after the network was reported
 
 	closeOnce sync.Once
 	closeErr  error
@@ -98,7 +100,7 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 		return nil, fmt.Errorf("masque: CONNECT-IP over HTTP/3: %w", err)
 	}
 
-	s := &h3Session{conn: conn, qconn: qconn, ctx: sessCtx, cancel: cancel}
+	s := &h3Session{conn: conn, qconn: qconn, ctx: sessCtx, cancel: cancel, lateRoutes: make(chan struct{})}
 	if err := s.awaitNetwork(cfg.AssignmentPolicy); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -148,15 +150,20 @@ func (s *h3Session) awaitNetwork(policy *AssignmentPolicy) error {
 		}
 		s.network.Routes, _ = rangesToPrefixes(s.ranges)
 	}
-	// After the grace period the device starts with no routes. The first
+	// After the grace period the network starts with no routes. The first
 	// advertisement that arrives later is still the initial one: watchRoutes
-	// installs it for outbound filtering rather than ending the session.
+	// adds it to the network rather than ending the session.
+	s.rmu.Lock()
+	s.reported = true
+	s.rmu.Unlock()
 	go s.watchRoutes()
 	return context.Cause(s.ctx)
 }
 
 // acceptRoutes records the first advertisement and compares each later one
-// with it. A changed advertisement requires a new session.
+// with it. A changed advertisement requires a new session. A first
+// advertisement after the grace period is added to the reported network and
+// announced on lateRoutes.
 func (s *h3Session) acceptRoutes(got []connectip.IPRoute) error {
 	if len(got) > maxRoutePrefixes {
 		return errRouteBudget
@@ -165,7 +172,8 @@ func (s *h3Session) acceptRoutes(got []connectip.IPRoute) error {
 	for _, r := range got {
 		ranges = append(ranges, ipRange{start: r.StartIP, end: r.EndIP, proto: r.IPProtocol})
 	}
-	if _, err := rangesToPrefixes(ranges); err != nil {
+	routes, err := rangesToPrefixes(ranges)
+	if err != nil {
 		return err
 	}
 	s.rmu.Lock()
@@ -178,6 +186,10 @@ func (s *h3Session) acceptRoutes(got []connectip.IPRoute) error {
 	}
 	s.routesSeen = true
 	s.ranges = ranges
+	if s.reported {
+		s.network.Routes = routes
+		close(s.lateRoutes)
+	}
 	return nil
 }
 
@@ -252,7 +264,13 @@ func (s *h3Session) WritePacket(b []byte) ([]byte, error) {
 	return s.conn.WritePacket(b)
 }
 
-func (s *h3Session) Network() connect.Network { return s.network }
+func (s *h3Session) Network() connect.Network {
+	s.rmu.RLock()
+	defer s.rmu.RUnlock()
+	return s.network
+}
+
+func (s *h3Session) networkUpdates() <-chan struct{} { return s.lateRoutes }
 
 func (s *h3Session) Transport() Transport { return TransportH3 }
 
