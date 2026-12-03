@@ -1,6 +1,7 @@
 # connect-go
 
 [![CI](https://github.com/datum-cloud/connect-go/actions/workflows/ci.yaml/badge.svg)](https://github.com/datum-cloud/connect-go/actions/workflows/ci.yaml)
+[![Conformance](https://github.com/datum-cloud/connect-go/actions/workflows/conformance.yaml/badge.svg)](CONFORMANCE.md)
 [![Go](https://img.shields.io/badge/go-1.27.4%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](#known-limits)
@@ -144,9 +145,11 @@ The client always uses TLS 1.3 or later and verifies the provider's certificate,
 - **Moving back to HTTP/3 opens a new session.** The provider ends the HTTP/2 session as it admits the HTTP/3 one, so packets in flight during the swap can be lost. If the provider admits HTTP/3 and then refuses it with a 503 because its MTU probe failed, the tunnel reconnects.
 - **Replaced sessions look like dropped ones.** The provider can't yet say why it closed a session, so when another client takes over the connector, this client reconnects. The client doesn't report `ErrReplaced` until the provider can. While the provider replaces a session it answers HTTP/3 with a 503, which the client treats as HTTP/3 being refused, so the new session can start on HTTP/2 and move back to HTTP/3 only after `H3Retry`.
 
+- **Contract scenarios still pending.** [CONFORMANCE.md](CONFORMANCE.md) maps each of the SDK contract's conformance scenarios to the tests that prove it. Seven are pending, among them network updates during a session and the contract version header.
+
 ## Develop
 
-Run `task ci` before sending a change. It checks formatting, vets and cross-builds for Linux, macOS and Windows, runs the tests with the race detector and coverage, and runs `govulncheck`. `task test:privileged` runs the tests that need root to create TUN devices. `task --list` shows the rest, including the `example:probe` and `example:tunnel` runs against a provider configured in `.env` (see [.env.example](.env.example)).
+Run `task ci` before sending a change. `task conformance` reports each SDK contract scenario with its tests' results. It checks formatting, vets and cross-builds for Linux, macOS and Windows, runs the tests with the race detector and coverage, and runs `govulncheck`. `task test:privileged` runs the tests that need root to create TUN devices. `task --list` shows the rest, including the `example:probe` and `example:tunnel` runs against a provider configured in `.env` (see [.env.example](.env.example)).
 
 ## License
 

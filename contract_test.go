@@ -12,11 +12,13 @@ import (
 	"testing"
 
 	"go.datum.net/connect-go"
+	"go.datum.net/connect-go/internal/conformance"
 )
 
 // pinnedContract is the contract revision the package documentation links
-// to. Moving the pin means updating it here and in doc.go.
-const pinnedContract = "https://github.com/datum-cloud/enhancements/blob/1f635f65b2e8aaac49bb3c187aec39b94cd3163f/enhancements/networking/connectors/sdks/contract.md"
+// to and CONFORMANCE.md is checked against. Moving the pin means updating
+// conformance.ContractRevision and doc.go.
+const pinnedContract = conformance.ContractURL
 
 func TestContractVersion(t *testing.T) {
 	v := connect.ContractVersion
