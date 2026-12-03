@@ -51,7 +51,7 @@ func main() {
 	os.Exit(run())
 }
 
-func run() int {
+func run() (exitCode int) {
 	var f cli.Flags
 	fs := flag.NewFlagSet("tunnel", flag.ExitOnError)
 	f.Register(fs)
@@ -113,7 +113,22 @@ func run() int {
 
 	commandStarted := false
 	commandDone := make(chan int, 1)
+	// configuredNetwork is the last network handed to netconfig, including
+	// one whose apply failed part way. The deferred Clear below removes it on
+	// every way out of run. It runs after the tunnel has stopped and before
+	// the device closes.
 	var configuredNetwork connect.Network
+	defer func() {
+		if !configuredNetwork.Address.IsValid() {
+			return
+		}
+		if err := netconfig.Clear(name, configuredNetwork); err != nil {
+			log.Error("clear network", "err", err)
+			if exitCode == 0 {
+				exitCode = exitSetup
+			}
+		}
+	}()
 	stopTunnel := func() {
 		cancel()
 		if commandStarted {
@@ -145,12 +160,14 @@ func run() int {
 		case ev := <-client.Events():
 			switch ev.State {
 			case connect.StateUp, connect.StateFallback:
+				// Record the network first, so the deferred Clear also removes
+				// what a failed apply left behind.
+				configuredNetwork = ev.Network
 				if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 					log.Error("apply network", "err", err)
 					stopTunnel()
 					return exitSetup
 				}
-				configuredNetwork = ev.Network
 				log.Info("network applied", "interface", name, "state", ev.State,
 					"transport", ev.Path.Transport, "address", ev.Network.Address, "routes", ev.Network.Routes)
 				if len(command) > 0 && !commandStarted {
@@ -166,6 +183,7 @@ func run() int {
 				if configuredNetwork.Address.IsValid() {
 					if err := netconfig.Clear(name, configuredNetwork); err != nil {
 						log.Error("clear network", "err", err)
+						configuredNetwork = connect.Network{} // already tried; don't clear again on exit
 						stopTunnel()
 						return exitSetup
 					}

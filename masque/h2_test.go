@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,7 +55,12 @@ func testH2Session(t *testing.T) (*h2Session, <-chan []byte) {
 	stream, peer := openTestStream(t, t.Context(), testTiming)
 	data := make(chan []byte, 16)
 	go peer.serve(false, data)
-	return &h2Session{stream: stream, done: make(chan struct{})}, data
+	return &h2Session{
+		stream:  stream,
+		done:    make(chan struct{}),
+		network: connect.Network{Prefix: netip.MustParsePrefix("fd00:0:1::/96")},                                                     // holds testSrc
+		ranges:  []ipRange{{start: netip.MustParseAddr("fd20::"), end: netip.MustParseAddr("fd20:0:ffff:ffff:ffff:ffff:ffff:ffff")}}, // holds testDst
+	}, data
 }
 
 // sentPacket waits for the next DATAGRAM capsule the peer receives and
@@ -100,6 +106,26 @@ func TestH2WritePacketDecrementsHopLimit(t *testing.T) {
 	want[7] = 63
 	if !bytes.Equal(got, want) {
 		t.Error("the sent packet differs beyond its hop limit")
+	}
+}
+
+func TestH2WritePacketEnforcesSourceAndRoutes(t *testing.T) {
+	s, data := testH2Session(t)
+
+	outside := ipv6Packet(100, 64)
+	copy(outside[8:24], netip.MustParseAddr("fd00:0:2::1").AsSlice()) // not the assigned prefix
+	unrouted := ipv6Packet(100, 64)
+	copy(unrouted[24:40], netip.MustParseAddr("fd30::1").AsSlice()) // no advertised route
+	for name, pkt := range map[string][]byte{"source": outside, "destination": unrouted} {
+		if reply, err := s.WritePacket(pkt); reply != nil || err != nil {
+			t.Fatalf("%s outside policy: reply %x, err %v; want it dropped", name, reply, err)
+		}
+	}
+	if reply, err := s.WritePacket(ipv6Packet(80, 64)); reply != nil || err != nil {
+		t.Fatalf("WritePacket: reply %x, err %v", reply, err)
+	}
+	if got := sentPacket(t, data); len(got) != 80 { // the first packet sent, so neither dropped one was
+		t.Errorf("the provider got a %d-byte packet, want 80", len(got))
 	}
 }
 
@@ -286,6 +312,40 @@ func reply(b []byte) []byte {
 	copy(b[8:24], b[24:40])
 	copy(b[24:40], src[:])
 	return b
+}
+
+// A session whose routes did not arrive within the grace period starts with
+// none, and treats the first advertisement that arrives later as the initial
+// one rather than as a change.
+func TestH2FirstRoutesAfterGraceAreInitial(t *testing.T) {
+	s := &h2Session{done: make(chan struct{}), haveRt: make(chan struct{}), lateRoutes: make(chan struct{})}
+	if err := s.finishNetwork(t.Context()); err != nil {
+		t.Fatalf("finishNetwork after the grace period: %v", err)
+	}
+	if got := s.Network().Routes; len(got) != 0 {
+		t.Fatalf("network has %d routes before any advertisement, want 0", len(got))
+	}
+	ranges := []ipRange{{start: netip.MustParseAddr("fd20::"), end: netip.MustParseAddr("fd20::ffff")}}
+	if err := s.acceptRoutes(ranges); err != nil {
+		t.Fatalf("first advertisement: %v", err)
+	}
+	if len(s.ranges) != 1 {
+		t.Errorf("recorded %d ranges, want 1", len(s.ranges))
+	}
+	if got, want := s.Network().Routes, []netip.Prefix{netip.MustParsePrefix("fd20::/112")}; !slices.Equal(got, want) {
+		t.Errorf("network routes = %v, want %v", got, want)
+	}
+	select {
+	case <-networkUpdates(s):
+	default:
+		t.Error("late routes did not announce a network update")
+	}
+	if err := s.acceptRoutes(ranges); err != nil {
+		t.Errorf("repeated advertisement: %v", err)
+	}
+	if err := s.acceptRoutes(nil); !errors.Is(err, errNetworkChanged) {
+		t.Errorf("changed advertisement: %v, want network changed", err)
+	}
 }
 
 // validICMPv6Checksum checks the ICMPv6 checksum of the IPv6 packet b.

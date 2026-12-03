@@ -52,8 +52,10 @@ type h2Session struct {
 	ranges     []ipRange
 	routes     []netip.Prefix
 	routesSet  bool
+	reported   bool // the network was fixed after the route grace period
 	haveAddr   chan struct{}
 	haveRt     chan struct{}
+	lateRoutes chan struct{} // closed when routes arrive after the network was reported
 	network    connect.Network
 }
 
@@ -91,6 +93,7 @@ func dialH2(ctx context.Context, cfg Config, credential string) (Session, error)
 		assignmentPolicy: cfg.AssignmentPolicy,
 		haveAddr:         make(chan struct{}),
 		haveRt:           make(chan struct{}),
+		lateRoutes:       make(chan struct{}),
 	}
 	// The session lives as long as ctx, as an HTTP request would.
 	s.stop = context.AfterFunc(ctx, func() { s.close(ctx.Err()) })
@@ -182,7 +185,9 @@ func (s *h2Session) acceptAssignment(prefixes []netip.Prefix) error {
 }
 
 // acceptRoutes compares the full advertisement, including protocol
-// restrictions that have no representation in the local route table.
+// restrictions that have no representation in the local route table. The
+// first advertisement is the initial one even after the grace period: it is
+// then added to the reported network and announced on lateRoutes.
 func (s *h2Session) acceptRoutes(ranges []ipRange) error {
 	s.nmu.Lock()
 	defer s.nmu.Unlock()
@@ -200,6 +205,10 @@ func (s *h2Session) acceptRoutes(ranges []ipRange) error {
 	s.ranges = ranges
 	s.routes = routes
 	close(s.haveRt)
+	if s.reported {
+		s.network.Routes = routes
+		close(s.lateRoutes)
+	}
 	return nil
 }
 
@@ -221,6 +230,12 @@ func (s *h2Session) awaitNetwork(ctx context.Context) error {
 		return ctx.Err()
 	case <-time.After(routeGrace):
 	}
+	return s.finishNetwork(ctx)
+}
+
+// finishNetwork fixes the network the session reports once the routes arrived
+// or the grace period ended.
+func (s *h2Session) finishNetwork(ctx context.Context) error {
 	s.nmu.Lock()
 	defer s.nmu.Unlock()
 	select {
@@ -230,8 +245,11 @@ func (s *h2Session) awaitNetwork(ctx context.Context) error {
 		return ctx.Err()
 	default:
 	}
-	s.routesSet = true // If the grace period expired, the initial route set is empty.
+	// If the grace period expired, the network starts with no routes and
+	// routesSet stays false: the first advertisement that arrives later is
+	// still the initial one, and acceptRoutes adds it to the network.
 	s.network.Routes = s.routes
+	s.reported = true
 	return nil
 }
 
@@ -268,6 +286,14 @@ func (s *h2Session) ReadPacket(b []byte) (int, error) {
 // answers an IPv6 packet too large for the provider with an ICMPv6 Packet
 // Too Big reporting InnerMTU. b itself is never modified.
 func (s *h2Session) WritePacket(b []byte) ([]byte, error) {
+	// As over HTTP/3, only send packets from the assigned prefix to a
+	// destination in the advertised routes.
+	s.nmu.Lock()
+	ranges := s.ranges
+	s.nmu.Unlock()
+	if !sourcedFrom(b, s.network.Prefix) || !allowedOutboundIPv6(b, ranges) {
+		return nil, nil
+	}
 	v6 := len(b) >= ipv6HeaderLen && b[0]>>4 == 6
 	if v6 && b[7] <= 1 {
 		return nil, nil // the hop limit would reach zero
@@ -321,7 +347,13 @@ func packetTooBig(b []byte) []byte {
 	return append(pkt, body...)
 }
 
-func (s *h2Session) Network() connect.Network { return s.network }
+func (s *h2Session) Network() connect.Network {
+	s.nmu.Lock()
+	defer s.nmu.Unlock()
+	return s.network
+}
+
+func (s *h2Session) networkUpdates() <-chan struct{} { return s.lateRoutes }
 
 func (s *h2Session) Transport() Transport { return TransportH2 }
 

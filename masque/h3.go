@@ -30,8 +30,13 @@ type h3Session struct {
 	qconn   *quic.Conn
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
-	network connect.Network
-	ranges  []ipRange
+	network connect.Network // Routes is guarded by rmu once the session is dialed
+
+	rmu        sync.RWMutex
+	ranges     []ipRange
+	routesSeen bool          // whether the provider has advertised routes yet
+	reported   bool          // the network was fixed after the route grace period
+	lateRoutes chan struct{} // closed when routes arrive after the network was reported
 
 	closeOnce sync.Once
 	closeErr  error
@@ -95,7 +100,7 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 		return nil, fmt.Errorf("masque: CONNECT-IP over HTTP/3: %w", err)
 	}
 
-	s := &h3Session{conn: conn, qconn: qconn, ctx: sessCtx, cancel: cancel}
+	s := &h3Session{conn: conn, qconn: qconn, ctx: sessCtx, cancel: cancel, lateRoutes: make(chan struct{})}
 	if err := s.awaitNetwork(cfg.AssignmentPolicy); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -134,9 +139,32 @@ func (s *h3Session) awaitNetwork(policy *AssignmentPolicy) error {
 	if cause := context.Cause(s.ctx); cause != nil {
 		return cause
 	}
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	late := errors.Is(err, context.DeadlineExceeded)
+	if err != nil && !late {
 		return fmt.Errorf("masque: routes: %w", err)
 	}
+	if !late {
+		// The initial advertisement arrived within the grace period.
+		if err := s.acceptRoutes(got); err != nil {
+			return err
+		}
+		s.network.Routes, _ = rangesToPrefixes(s.ranges)
+	}
+	// After the grace period the network starts with no routes. The first
+	// advertisement that arrives later is still the initial one: watchRoutes
+	// adds it to the network rather than ending the session.
+	s.rmu.Lock()
+	s.reported = true
+	s.rmu.Unlock()
+	go s.watchRoutes()
+	return context.Cause(s.ctx)
+}
+
+// acceptRoutes records the first advertisement and compares each later one
+// with it. A changed advertisement requires a new session. A first
+// advertisement after the grace period is added to the reported network and
+// announced on lateRoutes.
+func (s *h3Session) acceptRoutes(got []connectip.IPRoute) error {
 	if len(got) > maxRoutePrefixes {
 		return errRouteBudget
 	}
@@ -148,10 +176,21 @@ func (s *h3Session) awaitNetwork(policy *AssignmentPolicy) error {
 	if err != nil {
 		return err
 	}
-	s.network.Routes = routes
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	if s.routesSeen {
+		if !slices.Equal(s.ranges, ranges) {
+			return errNetworkChanged
+		}
+		return nil
+	}
+	s.routesSeen = true
 	s.ranges = ranges
-	go s.watchRoutes(got)
-	return context.Cause(s.ctx)
+	if s.reported {
+		s.network.Routes = routes
+		close(s.lateRoutes)
+	}
+	return nil
 }
 
 func (s *h3Session) watchAssignments(initial []connectip.AssignedAddress) {
@@ -168,15 +207,15 @@ func (s *h3Session) watchAssignments(initial []connectip.AssignedAddress) {
 	}
 }
 
-func (s *h3Session) watchRoutes(initial []connectip.IPRoute) {
+func (s *h3Session) watchRoutes() {
 	for {
 		routes, err := s.conn.Routes(s.ctx)
 		if err != nil {
 			_ = s.close(err)
 			return
 		}
-		if !slices.Equal(initial, routes) {
-			_ = s.close(errNetworkChanged)
+		if err := s.acceptRoutes(routes); err != nil {
+			_ = s.close(err)
 			return
 		}
 	}
@@ -216,13 +255,22 @@ func (s *h3Session) WritePacket(b []byte) ([]byte, error) {
 	}
 	// The dependency enforces the latest route authorization. Also honor the
 	// original route policy until the network change ends this session.
-	if !sourcedFrom(b, s.network.Prefix) || !allowedOutboundIPv6(b, s.ranges) {
+	s.rmu.RLock()
+	ranges := s.ranges
+	s.rmu.RUnlock()
+	if !sourcedFrom(b, s.network.Prefix) || !allowedOutboundIPv6(b, ranges) {
 		return nil, nil
 	}
 	return s.conn.WritePacket(b)
 }
 
-func (s *h3Session) Network() connect.Network { return s.network }
+func (s *h3Session) Network() connect.Network {
+	s.rmu.RLock()
+	defer s.rmu.RUnlock()
+	return s.network
+}
+
+func (s *h3Session) networkUpdates() <-chan struct{} { return s.lateRoutes }
 
 func (s *h3Session) Transport() Transport { return TransportH3 }
 
