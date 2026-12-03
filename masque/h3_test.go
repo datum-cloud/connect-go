@@ -13,16 +13,20 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
+	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/quicvarint"
+	"github.com/yosida95/uritemplate/v3"
 
 	"go.datum.net/connect-go/masque"
 	"go.datum.net/connect-go/masque/masquetest"
@@ -75,6 +79,17 @@ func h3Fixture(t *testing.T, h func(w http.ResponseWriter, r *http.Request, rele
 		VPC:         "ns/vpc",
 		DialTimeout: 500 * time.Millisecond,
 	}
+}
+
+// startH3 starts an HTTP/3 server that serves handler, and returns a Config
+// that reaches it with the default dial timeout.
+func startH3(t *testing.T, handler http.Handler) masque.Config {
+	t.Helper()
+	cfg := h3Fixture(t, func(w http.ResponseWriter, r *http.Request, _ <-chan struct{}) {
+		handler.ServeHTTP(w, r)
+	})
+	cfg.DialTimeout = 0
+	return cfg
 }
 
 // rawCapsule encodes a capsule: Type (i), Length (i), Value.
@@ -171,6 +186,89 @@ func TestH3SessionOutlivesDialTimeout(t *testing.T) {
 	defer sess.Close()
 	time.Sleep(2 * cfg.DialTimeout)
 	pingSession(t, sess, 7)
+}
+
+func TestH3PacketShortBuffer(t *testing.T) {
+	p := masquetest.New(t, masquetest.Options{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sess, err := masque.Dial(ctx, p.Config(), masque.TransportH3, p.Token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	if n, err := sess.ReadPacket(make([]byte, 20)); n != 0 || !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("ReadPacket with a buffer shorter than the IPv6 header = %d, %v", n, err)
+	}
+	if _, err := sess.WritePacket(masquetest.EchoRequest(sess.Network().Address, workload, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sess.ReadPacket(make([]byte, 40)); n != 0 || !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("ReadPacket with a buffer shorter than the IPv6 packet = %d, %v", n, err)
+	}
+	pingSession(t, sess, 2)
+}
+
+func TestH3WithdrawalEndsSession(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		withdraw func(*connectip.Conn) error
+	}{
+		{"assignment", func(c *connectip.Conn) error { return c.AssignAddresses(nil) }},
+		{"route", func(c *connectip.Conn) error { return c.AdvertiseRoute(nil) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ready := make(chan *connectip.Conn, 1)
+			assigned := netip.MustParsePrefix("2001:db8:1::/96")
+			destination := netip.MustParseAddr("2001:db8:2::1")
+			cfg := startH3(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tmpl, err := uritemplate.New("https://" + r.Host + "/.well-known/masque/ip/*/*/")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				req, err := connectip.ParseProxyRequest(r, tmpl)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				c, err := (&connectip.Proxy{}).Proxy(w, req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.Close()
+				if err := c.AssignAddresses([]netip.Prefix{assigned}); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := c.AdvertiseRoute([]connectip.IPRoute{{StartIP: destination, EndIP: destination}}); err != nil {
+					t.Error(err)
+					return
+				}
+				ready <- c
+				_, _ = c.ReadPacket(make([]byte, masque.InnerMTU))
+			}))
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			s, err := masque.Dial(ctx, cfg, masque.TransportH3, "test-credential")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			nw := s.Network()
+			if nw.Prefix != assigned || len(nw.Routes) != 1 || nw.Routes[0].Addr() != destination {
+				t.Fatalf("unexpected initial network: %v", nw)
+			}
+			if err := test.withdraw(<-ready); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.ReadPacket(make([]byte, masque.InnerMTU)); err == nil || !strings.Contains(err.Error(), "provider changed the tunnel") {
+				t.Fatalf("ReadPacket after withdrawal: %v", err)
+			}
+		})
+	}
 }
 
 // testCert makes a self-signed certificate for 127.0.0.1 and a pool that

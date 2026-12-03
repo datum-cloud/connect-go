@@ -5,6 +5,7 @@
 package masque
 
 import (
+	"errors"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -42,11 +43,37 @@ func TestRangesToPrefixes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := rangesToPrefixes(tt.ranges); !reflect.DeepEqual(got, tt.want) {
+			got, err := rangesToPrefixes(tt.ranges)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
 	}
+}
+
+func TestRouteBudget(t *testing.T) {
+	a := netip.MustParseAddr("2001:db8::1")
+	t.Run("input limit", func(t *testing.T) {
+		if _, err := rangesToPrefixes(make([]ipRange, maxRoutePrefixes+1)); !errors.Is(err, errRouteBudget) {
+			t.Errorf("converting too many input ranges returned %v", err)
+		}
+	})
+	t.Run("expansion limit", func(t *testing.T) {
+		ranges := make([]ipRange, maxRoutePrefixes)
+		for i := range ranges {
+			ranges[i] = ipRange{start: a, end: a}
+		}
+		if got, err := rangesToPrefixes(ranges); len(got) != 1 || err != nil {
+			t.Fatalf("the exact budget should fit and deduplicate, got %v, %v", got, err)
+		}
+		ranges[0].end = a.Next().Next()
+		if got, err := rangesToPrefixes(ranges); got != nil || !errors.Is(err, errRouteBudget) {
+			t.Errorf("converting too many output prefixes returned %v, %v", got, err)
+		}
+	})
 }
 
 func TestSourcedFrom(t *testing.T) {
@@ -68,15 +95,17 @@ func TestSourcedFrom(t *testing.T) {
 	}
 }
 
-func TestNetworkFrom(t *testing.T) {
-	nw, err := networkFrom(netip.MustParsePrefix("fd00:0:1:0:ff00:1::/96"), nil, InnerMTU)
+func TestNetworkFromAssignment(t *testing.T) {
+	nw, err := networkFromAssignment(netip.MustParsePrefix("2001:db8:1:0:ff00:1::/96"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nw.Address != netip.MustParseAddr("fd00:0:1:0:ff00:1::1") {
+	if nw.Address != netip.MustParseAddr("2001:db8:1:0:ff00:1::1") {
 		t.Errorf("address = %s, want the first after the prefix", nw.Address)
 	}
-	if _, err := networkFrom(netip.MustParsePrefix("192.0.2.0/24"), nil, InnerMTU); err == nil {
-		t.Error("an IPv4 assignment was accepted")
+	for _, bad := range []string{"192.0.2.0/24", "::ffff:192.0.2.0/120", "2001:db8::1/64", "::/128", "fe80::/64"} {
+		if _, err := networkFromAssignment(netip.MustParsePrefix(bad), nil); err == nil {
+			t.Errorf("invalid assignment %s was accepted", bad)
+		}
 	}
 }

@@ -5,19 +5,24 @@
 package masque
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go/quicvarint"
+	"golang.org/x/net/http2"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv6"
+
+	"go.datum.net/connect-go"
 )
 
 var (
@@ -151,7 +156,15 @@ func TestH2WritePacketTooBig(t *testing.T) {
 // fixtureSession is an h2Session reading capsules from r.
 func fixtureSession(t *testing.T, r io.Reader) *h2Session {
 	t.Helper()
+	// readLoop closes the stream when it ends; this one sends its frames
+	// to a peer that discards them.
+	conn, peer := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, peer) }()
+	t.Cleanup(func() { _ = peer.Close() })
+	bw := bufio.NewWriter(conn)
 	s := &h2Session{
+		stream:   &h2Stream{conn: conn, bw: bw, fr: http2.NewFramer(bw, conn), done: make(chan struct{})},
+		network:  connect.Network{Prefix: netip.MustParsePrefix("fd00:0:1::/96")}, // holds testSrc
 		packets:  make(chan []byte, 16),
 		done:     make(chan struct{}),
 		haveAddr: make(chan struct{}),
@@ -245,7 +258,7 @@ func TestH2OversizedCapsuleEndsSession(t *testing.T) {
 }
 
 func TestH2IgnoredCapsulesKeepSession(t *testing.T) {
-	want := ipv6Packet(60, 64)
+	want := reply(ipv6Packet(60, 64))
 	var stream []byte
 	stream = append(stream, capsule(0x2a, make([]byte, maxCapsuleValue))...)
 	stream = append(stream, capsule(capsuleDatagram, datagramValue(1, ipv6Packet(80, 64)))...)
@@ -263,6 +276,16 @@ func TestH2IgnoredCapsulesKeepSession(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no packet delivered")
 	}
+}
+
+// reply swaps the source and destination of the IPv6 packet b, so that it
+// is addressed to the session.
+func reply(b []byte) []byte {
+	var src [16]byte
+	copy(src[:], b[8:24])
+	copy(b[8:24], b[24:40])
+	copy(b[24:40], src[:])
+	return b
 }
 
 // validICMPv6Checksum checks the ICMPv6 checksum of the IPv6 packet b.

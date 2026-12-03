@@ -107,7 +107,7 @@ func parseAddressAssign(v []byte) ([]netip.Prefix, error) {
 		bits := int(rest[0])
 		v = rest[1:]
 		p := netip.PrefixFrom(addr, bits)
-		if !p.IsValid() {
+		if !p.IsValid() || p != p.Masked() {
 			return nil, fmt.Errorf("ADDRESS_ASSIGN: invalid prefix %s/%d", addr, bits)
 		}
 		out = append(out, p)

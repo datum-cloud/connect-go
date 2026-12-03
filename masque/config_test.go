@@ -4,7 +4,10 @@
 
 package masque
 
-import "testing"
+import (
+	"net/netip"
+	"testing"
+)
 
 func TestConfigDefaults(t *testing.T) {
 	tests := []struct {
@@ -39,5 +42,36 @@ func TestConfigRequiresAuthorityAndVPC(t *testing.T) {
 	}
 	if _, err := (Config{Authority: "a", VPC: "ns/net", Transport: "h4"}).withDefaults(); err == nil {
 		t.Error("an unknown transport was accepted")
+	}
+}
+
+func TestConfigAssignmentPrefixes(t *testing.T) {
+	prefix := netip.MustParsePrefix("2001:db8:1::/64")
+	input := []netip.Prefix{prefix}
+	cfg, err := (Config{Authority: "example.com", VPC: "ns/net", AssignmentPolicy: &AssignmentPolicy{AllowedPrefixes: input}}).withDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input[0] = netip.MustParsePrefix("2001:db8:2::/64")
+	if got := cfg.AssignmentPolicy.AllowedPrefixes[0]; got != prefix {
+		t.Errorf("configured prefix changed to %s, want %s", got, prefix)
+	}
+	if _, err := New(Config{Authority: "example.com", VPC: "ns/net", AssignmentPolicy: &AssignmentPolicy{}}); err == nil {
+		t.Error("New accepted an empty assignment policy")
+	}
+
+	badPrefixes := []netip.Prefix{
+		{},
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("::ffff:192.0.2.0/120"),
+		netip.MustParsePrefix("2001:db8:1::1/64"),
+	}
+	for _, bad := range badPrefixes {
+		t.Run(bad.String(), func(t *testing.T) {
+			cfg := Config{Authority: "example.com", VPC: "ns/net", AssignmentPolicy: &AssignmentPolicy{AllowedPrefixes: []netip.Prefix{prefix, bad}}}
+			if _, err := New(cfg); err == nil {
+				t.Errorf("New accepted invalid assignment policy entry %s", bad)
+			}
+		})
 	}
 }

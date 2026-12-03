@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -44,12 +45,16 @@ type h2Session struct {
 	errOnce sync.Once
 	err     error
 
-	nmu      sync.Mutex
-	prefix   netip.Prefix
-	routes   []netip.Prefix
-	haveAddr chan struct{}
-	haveRt   chan struct{}
-	network  connect.Network
+	assignmentPolicy *AssignmentPolicy
+
+	nmu        sync.Mutex
+	assignment []netip.Prefix
+	ranges     []ipRange
+	routes     []netip.Prefix
+	routesSet  bool
+	haveAddr   chan struct{}
+	haveRt     chan struct{}
+	network    connect.Network
 }
 
 func dialH2(ctx context.Context, cfg Config, credential string) (Session, error) {
@@ -80,14 +85,15 @@ func dialH2(ctx context.Context, cfg Config, credential string) (Session, error)
 	}
 
 	s := &h2Session{
-		stream:   stream,
-		packets:  make(chan []byte, 256),
-		done:     make(chan struct{}),
-		haveAddr: make(chan struct{}),
-		haveRt:   make(chan struct{}),
+		stream:           stream,
+		packets:          make(chan []byte, 256),
+		done:             make(chan struct{}),
+		assignmentPolicy: cfg.AssignmentPolicy,
+		haveAddr:         make(chan struct{}),
+		haveRt:           make(chan struct{}),
 	}
 	// The session lives as long as ctx, as an HTTP request would.
-	s.stop = context.AfterFunc(ctx, func() { _ = s.Close() })
+	s.stop = context.AfterFunc(ctx, func() { s.close(ctx.Err()) })
 	go s.readLoop(newCapsuleReader(stream))
 	if err := s.awaitNetwork(ctx); err != nil {
 		_ = s.Close()
@@ -101,7 +107,7 @@ func dialH2(ctx context.Context, cfg Config, credential string) (Session, error)
 // malformed or oversized capsule ends the session; capsules of unknown types
 // and datagrams on contexts other than 0 are dropped.
 func (s *h2Session) readLoop(cr *capsuleReader) {
-	var addrOnce, rtOnce sync.Once
+	defer s.stream.Close()
 	for {
 		typ, v, err := cr.next()
 		if err != nil {
@@ -115,13 +121,15 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 				s.fail(err)
 				return
 			}
-			if id != 0 {
-				continue // unknown contexts, such as MTU probes, are dropped
+			if id != 0 || !validInboundIPv6(pkt, s.network.Prefix) {
+				continue // unknown contexts, such as MTU probes, and packets outside the session are dropped
 			}
 			select {
 			case s.packets <- pkt:
 			case <-s.done:
 				return
+			default:
+				// Keep reading control capsules if the packet consumer falls behind.
 			}
 		case capsuleAddressAssign:
 			prefixes, err := parseAddressAssign(v)
@@ -129,14 +137,9 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 				s.fail(fmt.Errorf("%w: %w", errMalformedCapsule, err))
 				return
 			}
-			for _, p := range prefixes {
-				if p.Addr().Is6() {
-					s.nmu.Lock()
-					s.prefix = p
-					s.nmu.Unlock()
-					addrOnce.Do(func() { close(s.haveAddr) })
-					break
-				}
+			if err := s.acceptAssignment(prefixes); err != nil {
+				s.fail(err)
+				return
 			}
 		case capsuleRouteAdvertisement:
 			ranges, err := parseRouteAdvertisement(v)
@@ -144,12 +147,60 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 				s.fail(fmt.Errorf("%w: %w", errMalformedCapsule, err))
 				return
 			}
-			s.nmu.Lock()
-			s.routes = rangesToPrefixes(ranges)
-			s.nmu.Unlock()
-			rtOnce.Do(func() { close(s.haveRt) })
+			if err := s.acceptRoutes(ranges); err != nil {
+				s.fail(err)
+				return
+			}
 		}
 	}
+}
+
+// acceptAssignment records the initial IPv6 assignment. A changed assignment
+// requires a new session so the caller can install the new network.
+func (s *h2Session) acceptAssignment(prefixes []netip.Prefix) error {
+	s.nmu.Lock()
+	defer s.nmu.Unlock()
+	if s.network.Prefix.IsValid() {
+		if !slices.Equal(s.assignment, prefixes) {
+			return fmt.Errorf("masque: HTTP/2 address assignment: %w", errNetworkChanged)
+		}
+		return nil
+	}
+	for _, p := range prefixes {
+		if p.Addr().Is6() && !p.Addr().Is4In6() {
+			network, err := networkFromAssignment(p, s.assignmentPolicy)
+			if err != nil {
+				return err
+			}
+			s.assignment = prefixes
+			s.network = network
+			close(s.haveAddr)
+			break
+		}
+	}
+	return nil
+}
+
+// acceptRoutes compares the full advertisement, including protocol
+// restrictions that have no representation in the local route table.
+func (s *h2Session) acceptRoutes(ranges []ipRange) error {
+	s.nmu.Lock()
+	defer s.nmu.Unlock()
+	if s.routesSet {
+		if !slices.Equal(s.ranges, ranges) {
+			return fmt.Errorf("masque: HTTP/2 route advertisement: %w", errNetworkChanged)
+		}
+		return nil
+	}
+	routes, err := rangesToPrefixes(ranges)
+	if err != nil {
+		return err
+	}
+	s.routesSet = true
+	s.ranges = ranges
+	s.routes = routes
+	close(s.haveRt)
+	return nil
 }
 
 func (s *h2Session) awaitNetwork(ctx context.Context) error {
@@ -165,13 +216,23 @@ func (s *h2Session) awaitNetwork(ctx context.Context) error {
 	select {
 	case <-s.haveRt:
 	case <-s.done:
+		return s.err
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-time.After(routeGrace):
 	}
 	s.nmu.Lock()
 	defer s.nmu.Unlock()
-	var err error
-	s.network, err = networkFrom(s.prefix, s.routes, InnerMTU)
-	return err
+	select {
+	case <-s.done:
+		return s.err
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	s.routesSet = true // If the grace period expired, the initial route set is empty.
+	s.network.Routes = s.routes
+	return nil
 }
 
 func (s *h2Session) fail(err error) {
@@ -187,6 +248,14 @@ func (s *h2Session) fail(err error) {
 func (s *h2Session) ReadPacket(b []byte) (int, error) {
 	select {
 	case pkt := <-s.packets:
+		select {
+		case <-s.done:
+			return 0, s.err
+		default:
+		}
+		if len(b) < len(pkt) {
+			return 0, io.ErrShortBuffer
+		}
 		return copy(b, pkt), nil
 	case <-s.done:
 		return 0, s.err
@@ -260,6 +329,10 @@ func (s *h2Session) Close() error {
 	if s.stop != nil {
 		s.stop()
 	}
-	s.fail(net.ErrClosed)
+	return s.close(net.ErrClosed)
+}
+
+func (s *h2Session) close(err error) error {
+	s.fail(err)
 	return s.stream.Close()
 }

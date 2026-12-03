@@ -124,7 +124,7 @@ tasks:
     desc: >-
       Join the gVPC through a TUN interface (Linux, asks for sudo). Anything
       after -- runs once the tunnel is up, e.g.
-      task example:tunnel -- curl -sS http://[fd20::1]/
+      task example:tunnel -- curl -sS http://[2001:db8:1::1]/
     env: *example-env
     preconditions: *example-preconditions
     interactive: true

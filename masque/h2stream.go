@@ -50,7 +50,7 @@ type h2Stream struct {
 	closeErr  error
 
 	mu             sync.Mutex
-	cond           *sync.Cond
+	windowChanged  chan struct{} // closed and replaced when send credit changes
 	connWin        int64         // what the peer lets us send on the connection
 	streamWin      int64         // and on the stream
 	peerInitWindow int64         // the peer's SETTINGS_INITIAL_WINDOW_SIZE
@@ -101,7 +101,8 @@ var (
 	errNoExtendedConnect = errors.New("provider doesn't enable HTTP/2 Extended CONNECT")
 	// errH2Idle means the provider sent nothing, not even a PING ACK, for
 	// the idle timeout.
-	errH2Idle = errors.New("HTTP/2 connection idle")
+	errH2Idle               = errors.New("HTTP/2 connection idle")
+	errH2FlowControlTimeout = errors.New("HTTP/2 timed out waiting for send credit")
 )
 
 // openH2Stream sends the connection preface and an Extended CONNECT request
@@ -130,10 +131,11 @@ func openH2Stream(ctx context.Context, conn net.Conn, protocol, authority, path 
 		streamWin:      65535,
 		peerInitWindow: 65535,
 		maxFrame:       h2MinFrame,
+		windowChanged:  make(chan struct{}),
 		done:           make(chan struct{}),
 	}
-	s.cond = sync.NewCond(&s.mu)
 	s.fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+	s.fr.SetMaxReadFrameSize(h2MinFrame)
 
 	err := s.handshake(protocol, authority, path, header)
 	status := 0
@@ -386,7 +388,7 @@ func (s *h2Stream) handleControl(f http2.Frame) error {
 		case h2StreamID:
 			s.streamWin += int64(f.Increment)
 		}
-		s.cond.Broadcast()
+		s.notifyWindowChange()
 		s.mu.Unlock()
 	case *http2.GoAwayFrame:
 		if f.LastStreamID < h2StreamID {
@@ -415,12 +417,18 @@ func (s *h2Stream) applySettings(f *http2.SettingsFrame) error {
 		}
 		return nil
 	})
-	s.cond.Broadcast()
+	s.notifyWindowChange()
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	return s.write(func() error { return s.fr.WriteSettingsAck() })
+}
+
+// notifyWindowChange wakes writers waiting for credit. The caller holds mu.
+func (s *h2Stream) notifyWindowChange() {
+	close(s.windowChanged)
+	s.windowChanged = make(chan struct{})
 }
 
 // write runs fn, which writes frames, under the write lock and flushes.
@@ -443,11 +451,7 @@ func (s *h2Stream) Write(b []byte) (int, error) {
 	sent := 0
 	for len(b) > 0 {
 		s.mu.Lock()
-		for s.err == nil && (s.connWin <= 0 || s.streamWin <= 0) {
-			s.cond.Wait()
-		}
-		if s.err != nil {
-			err := s.err
+		if err := s.waitForCredit(); err != nil {
 			s.mu.Unlock()
 			return sent, err
 		}
@@ -466,6 +470,29 @@ func (s *h2Stream) Write(b []byte) (int, error) {
 	return sent, nil
 }
 
+// waitForCredit holds mu on entry and return. Each wait has its own
+// deadline, which only resets once the writer makes DATA progress.
+func (s *h2Stream) waitForCredit() error {
+	if s.err != nil || (s.connWin > 0 && s.streamWin > 0) {
+		return s.err
+	}
+	timer := time.NewTimer(s.writeTimeout)
+	defer timer.Stop()
+	for s.err == nil && (s.connWin <= 0 || s.streamWin <= 0) {
+		windowChanged := s.windowChanged
+		s.mu.Unlock()
+		select {
+		case <-windowChanged:
+		case <-s.done:
+		case <-timer.C:
+			s.fail(errH2FlowControlTimeout)
+			_ = s.conn.Close()
+		}
+		s.mu.Lock()
+	}
+	return s.err
+}
+
 // Read reads the response's DATA.
 func (s *h2Stream) Read(b []byte) (int, error) { return s.body.Read(b) }
 
@@ -477,7 +504,6 @@ func (s *h2Stream) fail(err error) {
 		s.err = err
 		close(s.done)
 	}
-	s.cond.Broadcast()
 	s.mu.Unlock()
 	if s.pw != nil {
 		_ = s.pw.CloseWithError(err)

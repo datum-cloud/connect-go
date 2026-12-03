@@ -6,9 +6,14 @@ package masque
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
+	"slices"
+	"sync"
 	"time"
 
 	connectip "github.com/quic-go/connect-ip-go"
@@ -23,8 +28,13 @@ import (
 type h3Session struct {
 	conn    *connectip.Conn
 	qconn   *quic.Conn
-	cancel  context.CancelFunc
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
 	network connect.Network
+	ranges  []ipRange
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func dialH3(ctx context.Context, cfg Config, credential string) (Session, error) {
@@ -50,10 +60,10 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 	}
 
 	// The request context lives as long as the session, not the dial.
-	sessCtx, cancel := context.WithCancel(ctx)
+	sessCtx, cancel := context.WithCancelCause(ctx)
 	req, err := connectip.NewRequest(sessCtx, tmpl)
 	if err != nil {
-		cancel()
+		cancel(err)
 		_ = qconn.CloseWithError(0, "")
 		return nil, fmt.Errorf("masque: request: %w", err)
 	}
@@ -64,7 +74,7 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 	// settings and response. Only the dial's deadline ends it, not the
 	// session's lifetime, so the hook is stopped once the response is in.
 	stopBound := context.AfterFunc(dialCtx, func() {
-		cancel()
+		cancel(dialCtx.Err())
 		_ = qconn.CloseWithError(0, "")
 	})
 	conn, rsp, err := cc.Dial(req)
@@ -74,7 +84,7 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 		err = dialCtx.Err()
 	}
 	if err != nil {
-		cancel()
+		cancel(err)
 		_ = qconn.CloseWithError(0, "")
 		if rsp != nil && rsp.StatusCode >= 300 {
 			return nil, &StatusError{Transport: TransportH3, Code: rsp.StatusCode}
@@ -85,8 +95,8 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 		return nil, fmt.Errorf("masque: CONNECT-IP over HTTP/3: %w", err)
 	}
 
-	s := &h3Session{conn: conn, qconn: qconn, cancel: cancel}
-	if err := s.awaitNetwork(ctx); err != nil {
+	s := &h3Session{conn: conn, qconn: qconn, ctx: sessCtx, cancel: cancel}
+	if err := s.awaitNetwork(cfg.AssignmentPolicy); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -95,8 +105,8 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 
 // awaitNetwork waits for the address assignment, then briefly for the
 // routes, which the provider sends right after it.
-func (s *h3Session) awaitNetwork(ctx context.Context) error {
-	actx, cancel := context.WithTimeout(ctx, assignmentWait)
+func (s *h3Session) awaitNetwork(policy *AssignmentPolicy) error {
+	actx, cancel := context.WithTimeout(s.ctx, assignmentWait)
 	defer cancel()
 	assigned, err := s.conn.ReceiveAddressAssignment(actx)
 	if err != nil {
@@ -104,43 +114,127 @@ func (s *h3Session) awaitNetwork(ctx context.Context) error {
 	}
 	var prefix netip.Prefix
 	for _, a := range assigned {
-		if a.IPPrefix.Addr().Is6() {
+		if !a.Rejected() && a.IPPrefix.Addr().Is6() && !a.IPPrefix.Addr().Is4In6() {
 			prefix = a.IPPrefix
 			break
 		}
 	}
 	if !prefix.IsValid() {
-		return fmt.Errorf("%w: got %v", ErrNoAssignment, assigned)
+		return ErrNoAssignment
+	}
+	s.network, err = networkFromAssignment(prefix, policy)
+	if err != nil {
+		return err
 	}
 
-	rctx, rcancel := context.WithTimeout(ctx, routeGrace)
+	go s.watchAssignments(assigned)
+	rctx, rcancel := context.WithTimeout(s.ctx, routeGrace)
 	defer rcancel()
-	var routes []netip.Prefix
-	if got, err := s.conn.Routes(rctx); err == nil {
-		ranges := make([]ipRange, 0, len(got))
-		for _, r := range got {
-			ranges = append(ranges, ipRange{start: r.StartIP, end: r.EndIP, proto: r.IPProtocol})
-		}
-		routes = rangesToPrefixes(ranges)
-	} else if !errors.Is(err, context.DeadlineExceeded) {
+	got, err := s.conn.Routes(rctx)
+	if cause := context.Cause(s.ctx); cause != nil {
+		return cause
+	}
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("masque: routes: %w", err)
 	}
-
-	s.network, err = networkFrom(prefix, routes, InnerMTU)
-	return err
+	if len(got) > maxRoutePrefixes {
+		return errRouteBudget
+	}
+	ranges := make([]ipRange, 0, len(got))
+	for _, r := range got {
+		ranges = append(ranges, ipRange{start: r.StartIP, end: r.EndIP, proto: r.IPProtocol})
+	}
+	routes, err := rangesToPrefixes(ranges)
+	if err != nil {
+		return err
+	}
+	s.network.Routes = routes
+	s.ranges = ranges
+	go s.watchRoutes(got)
+	return context.Cause(s.ctx)
 }
 
-func (s *h3Session) ReadPacket(b []byte) (int, error) { return s.conn.ReadPacket(b) }
+func (s *h3Session) watchAssignments(initial []connectip.AssignedAddress) {
+	for {
+		assigned, err := s.conn.ReceiveAddressAssignment(s.ctx)
+		if err != nil {
+			_ = s.close(err)
+			return
+		}
+		if !slices.Equal(initial, assigned) {
+			_ = s.close(errNetworkChanged)
+			return
+		}
+	}
+}
 
-func (s *h3Session) WritePacket(b []byte) ([]byte, error) { return s.conn.WritePacket(b) }
+func (s *h3Session) watchRoutes(initial []connectip.IPRoute) {
+	for {
+		routes, err := s.conn.Routes(s.ctx)
+		if err != nil {
+			_ = s.close(err)
+			return
+		}
+		if !slices.Equal(initial, routes) {
+			_ = s.close(errNetworkChanged)
+			return
+		}
+	}
+}
+
+func (s *h3Session) ReadPacket(b []byte) (int, error) {
+	if err := context.Cause(s.ctx); err != nil {
+		return 0, err
+	}
+	if len(b) < ipv6HeaderLen {
+		return 0, io.ErrShortBuffer
+	}
+	for {
+		n, err := s.conn.ReadPacket(b)
+		if cause := context.Cause(s.ctx); cause != nil {
+			return 0, cause
+		}
+		if err != nil {
+			return 0, err
+		}
+		// The dependency validates against the latest assignment. Also enforce
+		// the prefix advertised to the device until a watcher ends the session.
+		if validInboundIPv6(b[:n], s.network.Prefix) {
+			return n, nil
+		}
+		// The dependency can truncate a valid packet when copying into b.
+		if n == len(b) && b[0]>>4 == 6 && ipv6HeaderLen+int(binary.BigEndian.Uint16(b[4:6])) > n &&
+			s.network.Prefix.Contains(netip.AddrFrom16([16]byte(b[24:40]))) {
+			return 0, io.ErrShortBuffer
+		}
+	}
+}
+
+func (s *h3Session) WritePacket(b []byte) ([]byte, error) {
+	if err := context.Cause(s.ctx); err != nil {
+		return nil, err
+	}
+	// The dependency enforces the latest route authorization. Also honor the
+	// original route policy until the network change ends this session.
+	if !sourcedFrom(b, s.network.Prefix) || !allowedOutboundIPv6(b, s.ranges) {
+		return nil, nil
+	}
+	return s.conn.WritePacket(b)
+}
 
 func (s *h3Session) Network() connect.Network { return s.network }
 
 func (s *h3Session) Transport() Transport { return TransportH3 }
 
 func (s *h3Session) Close() error {
-	s.cancel()
-	err := s.conn.Close()
-	_ = s.qconn.CloseWithError(0, "")
-	return err
+	return s.close(net.ErrClosed)
+}
+
+func (s *h3Session) close(cause error) error {
+	s.closeOnce.Do(func() {
+		s.cancel(cause)
+		s.closeErr = s.conn.Close()
+		_ = s.qconn.CloseWithError(0, "")
+	})
+	return s.closeErr
 }

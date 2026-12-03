@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,6 +57,9 @@ type Config struct {
 	InsecureSkipVerify bool
 	// VPC is the Galactic-VPC selector, namespace/name.
 	VPC string
+	// AssignmentPolicy optionally limits the provider's IPv6 assignment.
+	// A nil policy trusts the provider's assignment.
+	AssignmentPolicy *AssignmentPolicy
 	// Transport selects HTTP/3, HTTP/2 or both. Empty means TransportAuto.
 	Transport Transport
 	// DialTimeout bounds one connection attempt. Zero means 15 s.
@@ -65,6 +70,13 @@ type Config struct {
 	// HTTP/3 session comes up. Zero means 30 s; a negative value turns
 	// moving back off. It applies only with TransportAuto.
 	H3Retry time.Duration
+}
+
+// AssignmentPolicy limits the prefix assigned to the client.
+type AssignmentPolicy struct {
+	// AllowedPrefixes lists trusted IPv6 prefixes. The provider's full
+	// assignment must fit within one entry.
+	AllowedPrefixes []netip.Prefix
 }
 
 // Defaults and bounds for Config.H3Retry.
@@ -79,6 +91,18 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.VPC == "" || !strings.Contains(c.VPC, "/") {
 		return c, errors.New("masque: VPC is required, as namespace/name")
+	}
+	if c.AssignmentPolicy != nil {
+		allowed := slices.Clone(c.AssignmentPolicy.AllowedPrefixes)
+		if len(allowed) == 0 {
+			return c, errors.New("masque: assignment policy requires at least one allowed IPv6 prefix")
+		}
+		for _, p := range allowed {
+			if !validAssignmentPrefix(p) {
+				return c, fmt.Errorf("masque: invalid allowed assignment prefix %s, want a canonical IPv6 prefix", p)
+			}
+		}
+		c.AssignmentPolicy = &AssignmentPolicy{AllowedPrefixes: allowed}
 	}
 	if c.Endpoint == "" {
 		c.Endpoint = c.Authority

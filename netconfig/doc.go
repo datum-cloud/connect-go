@@ -7,6 +7,6 @@
 // OS state, and it is optional; an app can apply the network itself, or
 // hand it to an OS VPN framework such as macOS NetworkExtension.
 //
-// Apply is implemented on Linux. On every other platform it returns an
-// error wrapping errors.ErrUnsupported, so the package still builds there.
+// Apply, ApplyWithPolicy, and Clear are implemented on Linux. On every other
+// platform they return an error wrapping errors.ErrUnsupported.
 package netconfig

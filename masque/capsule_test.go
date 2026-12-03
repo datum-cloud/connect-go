@@ -65,8 +65,8 @@ func TestCapsuleRoundTrip(t *testing.T) {
 	if err != nil || len(ranges) != 1 {
 		t.Fatalf("ROUTE_ADVERTISEMENT = %v, %v", ranges, err)
 	}
-	if got := rangesToPrefixes(ranges); len(got) != 1 || got[0] != netip.MustParsePrefix("fd00:0:1::/64") {
-		t.Fatalf("routes = %v, want [fd00:0:1::/64]", got)
+	if got, err := rangesToPrefixes(ranges); err != nil || len(got) != 1 || got[0] != netip.MustParsePrefix("fd00:0:1::/64") {
+		t.Fatalf("routes = %v, %v, want [fd00:0:1::/64]", got, err)
 	}
 
 	if _, _, err := cr.next(); err != io.EOF {

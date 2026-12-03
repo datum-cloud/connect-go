@@ -11,6 +11,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"unicode"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -18,74 +22,103 @@ import (
 	"go.datum.net/connect-go"
 )
 
-// Apply configures the interface ifname for nw: it enables IPv6 on it, sets
-// the MTU, assigns the client's address as a /128, brings the link up and
-// replaces a route to every advertised destination through it, sourced from
-// that address.
-//
-// Apply reconciles the interface rather than only adding to it: it removes
-// global IPv6 addresses on the link other than nw.Address, and the routes
-// through the link that it would have added but that nw.Routes no longer
-// lists. Link-local addresses and the kernel's own routes stay. Apply is
-// idempotent, so it can run again after a reconnect, with the same network
-// or a new one.
+// Apply configures a dedicated tunnel interface with a locally trusted
+// address. Use [ApplyWithPolicy] for a provider assignment and its routes.
 func Apply(ifname string, nw connect.Network) error {
-	if !nw.Address.IsValid() {
-		return errors.New("netconfig: network has no address")
-	}
-	if !nw.Address.Is6() || nw.Address.Is4In6() {
-		return fmt.Errorf("netconfig: address %s is not IPv6", nw.Address)
-	}
-	for _, p := range nw.Routes {
-		if !p.Addr().Is6() || p.Addr().Is4In6() {
-			return fmt.Errorf("netconfig: route %s is not IPv6", p)
-		}
-	}
-	if err := enableIPv6(ifname); err != nil {
+	if err := validateAddress(nw.Address); err != nil {
 		return err
 	}
-	link, err := netlink.LinkByName(ifname)
+	if len(nw.Routes) != 0 {
+		return errors.New("netconfig: use ApplyWithPolicy to authorize routes")
+	}
+	return apply(ifname, nw)
+}
+
+// applyMu serializes the read and reconcile operations within this process.
+var applyMu sync.Mutex
+
+// routeProtocol identifies routes installed by this package on the tunnel
+// interface. Other route managers should use their own protocol value.
+const routeProtocol netlink.RouteProtocol = 253
+
+// ApplyWithPolicy configures a dedicated tunnel interface with the supplied
+// MTU, client address, and approved routes. It reconciles its own routes and
+// removes global IPv6 addresses on that interface left by previous assignments.
+// It refuses to install a route whose destination has an existing main-table
+// route owned by another interface or route manager.
+//
+// The assignment and each advertised route must pass policy before the
+// interface is changed. When nw.Prefix is omitted, the assignment is nw.Address/128.
+func ApplyWithPolicy(ifname string, nw connect.Network, policy RoutePolicy) error {
+	if err := validateAddress(nw.Address); err != nil {
+		return err
+	}
+	if err := validateAllowedAssignment(nw.Address, nw.Prefix, policy.AllowedAddressPrefixes); err != nil {
+		return err
+	}
+	if err := validateRoutes(nw.Routes, policy); err != nil {
+		return err
+	}
+	return apply(ifname, nw)
+}
+
+func apply(ifname string, nw connect.Network) error {
+	applyMu.Lock()
+	defer applyMu.Unlock()
+	link, err := resolveLink(ifname)
 	if err != nil {
-		return fmt.Errorf("netconfig: %s: %w", ifname, err)
+		return err
+	}
+
+	index := link.Attrs().Index
+	routes, err := retryDump(func() ([]netlink.Route, error) {
+		return netlink.RouteList(nil, netlink.FAMILY_V6)
+	})
+	if err != nil {
+		return fmt.Errorf("netconfig: list routes: %w", err)
+	}
+	existing, stale, err := planRoutes(routes, index, nw.Routes)
+	if err != nil {
+		return err
+	}
+
+	if err := enableIPv6(ifname); err != nil {
+		return err
 	}
 	if nw.MTU > 0 {
 		if err := netlink.LinkSetMTU(link, nw.MTU); err != nil {
 			return fmt.Errorf("netconfig: MTU: %w", err)
 		}
 	}
-	addr := &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.IP(nw.Address.AsSlice()), Mask: net.CIDRMask(128, 128)},
-		// No duplicate address detection: nothing else is on this link,
-		// and DAD would hold the address tentative for a second.
-		Flags: unix.IFA_F_NODAD,
-	}
+	addr := tunnelAddress(nw.Address)
 	if err := netlink.AddrReplace(link, addr); err != nil {
 		return fmt.Errorf("netconfig: address %s: %w", nw.Address, err)
 	}
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fmt.Errorf("netconfig: link up: %w", err)
 	}
-	index := link.Attrs().Index
 	src := net.IP(nw.Address.AsSlice())
-	for _, p := range nw.Routes {
-		route := &netlink.Route{LinkIndex: index, Dst: ipNet(p.Masked()), Src: src, Scope: netlink.SCOPE_LINK}
-		if err := netlink.RouteReplace(route); err != nil {
+	for p, old := range existing {
+		if old.Src.Equal(src) {
+			continue
+		}
+		route := netlink.Route{
+			LinkIndex: index,
+			Dst:       ipNet(p),
+			Src:       src,
+			Scope:     netlink.SCOPE_LINK,
+			Protocol:  routeProtocol,
+			Family:    netlink.FAMILY_V6,
+			Table:     unix.RT_TABLE_MAIN,
+		}
+		if err := installRoute(&route, &old); err != nil {
 			return fmt.Errorf("netconfig: route %s: %w", p, err)
 		}
 	}
 
-	// Remove what an earlier Apply left behind. Routes go first, while
-	// their source address still exists.
-	routes, err := retryDump(func() ([]netlink.Route, error) {
-		return netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{LinkIndex: index}, netlink.RT_FILTER_OIF)
-	})
-	if err != nil {
-		return fmt.Errorf("netconfig: list routes: %w", err)
-	}
-	for _, r := range staleRoutes(routes, index, nw.Routes) {
-		if err := netlink.RouteDel(&r); err != nil && !errors.Is(err, unix.ESRCH) {
-			return fmt.Errorf("netconfig: remove route %s: %w", r.Dst, err)
-		}
+	// Remove stale routes before removing their source addresses.
+	if err := removeRoutes(stale); err != nil {
+		return err
 	}
 	addrs, err := retryDump(func() ([]netlink.Addr, error) {
 		return netlink.AddrList(link, netlink.FAMILY_V6)
@@ -99,6 +132,119 @@ func Apply(ifname string, nw connect.Network) error {
 		}
 	}
 	return nil
+}
+
+// Clear removes routes managed by this package on the dedicated tunnel
+// interface and the address of the last successfully applied network. It
+// succeeds if the configuration or interface has already been removed.
+func Clear(ifname string, nw connect.Network) error {
+	if err := validateAddress(nw.Address); err != nil {
+		return err
+	}
+
+	applyMu.Lock()
+	defer applyMu.Unlock()
+	link, err := resolveLink(ifname)
+	var notFound netlink.LinkNotFoundError
+	if errors.As(err, &notFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	index := link.Attrs().Index
+	routes, err := retryDump(func() ([]netlink.Route, error) {
+		filter := &netlink.Route{LinkIndex: index, Protocol: routeProtocol}
+		return netlink.RouteListFiltered(netlink.FAMILY_V6, filter, netlink.RT_FILTER_OIF|netlink.RT_FILTER_PROTOCOL)
+	})
+	if err != nil {
+		return fmt.Errorf("netconfig: list routes: %w", err)
+	}
+	owned := slices.DeleteFunc(routes, func(r netlink.Route) bool {
+		return !routePrefix(r).IsValid() || !ownedTunnelRoute(r, index)
+	})
+	if err := removeRoutes(owned); err != nil {
+		return err
+	}
+
+	addrs, err := retryDump(func() ([]netlink.Addr, error) {
+		return netlink.AddrList(link, netlink.FAMILY_V6)
+	})
+	if err != nil {
+		return fmt.Errorf("netconfig: list addresses: %w", err)
+	}
+	want := tunnelAddress(nw.Address)
+	for _, addr := range addrs {
+		if addr.IPNet == nil || !addr.Equal(*want) || addr.Flags&unix.IFA_F_NODAD == 0 {
+			continue
+		}
+		if err := netlink.AddrDel(link, &addr); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
+			return fmt.Errorf("netconfig: remove address %s: %w", addr.IPNet, err)
+		}
+		break
+	}
+	return nil
+}
+
+func validateAddress(addr netip.Addr) error {
+	if !addr.IsValid() {
+		return errors.New("netconfig: network has no address")
+	}
+	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || !addr.IsGlobalUnicast() {
+		return fmt.Errorf("netconfig: address %s must be an unscoped IPv6 global unicast address", addr)
+	}
+	return nil
+}
+
+func validateAllowedAssignment(addr netip.Addr, assignment netip.Prefix, allowed []netip.Prefix) error {
+	if assignment == (netip.Prefix{}) {
+		assignment = netip.PrefixFrom(addr, 128)
+	}
+	if !ipv6Prefix(assignment) || assignment != assignment.Masked() || !assignment.Contains(addr) {
+		return fmt.Errorf("netconfig: invalid IPv6 assignment %s for address %s", assignment, addr)
+	}
+	for _, p := range allowed {
+		if !ipv6Prefix(p) {
+			return fmt.Errorf("netconfig: invalid allowed IPv6 address prefix %s", p)
+		}
+	}
+	if !prefixAllowed(assignment, allowed) {
+		return fmt.Errorf("netconfig: assigned prefix %s is outside the allowed address prefixes", assignment)
+	}
+	return nil
+}
+
+func tunnelAddress(addr netip.Addr) *netlink.Addr {
+	return &netlink.Addr{
+		IPNet: ipNet(netip.PrefixFrom(addr, 128)),
+		// IPv6 duplicate address detection is unnecessary on this dedicated link.
+		Flags: unix.IFA_F_NODAD,
+	}
+}
+
+func resolveLink(ifname string) (netlink.Link, error) {
+	if !validInterfaceName(ifname) {
+		return nil, fmt.Errorf("netconfig: invalid interface name %q", ifname)
+	}
+	link, err := netlink.LinkByName(ifname)
+	if err != nil {
+		return nil, fmt.Errorf("netconfig: %s: %w", ifname, err)
+	}
+	if link.Attrs().Name != ifname {
+		return nil, fmt.Errorf("netconfig: %q must be the primary interface name", ifname)
+	}
+	return link, nil
+}
+
+func removeRoutes(routes []netlink.Route) error {
+	var errs []error
+	for _, route := range routes {
+		if err := netlink.RouteDel(&route); err != nil && !errors.Is(err, unix.ESRCH) {
+			errs = append(errs, fmt.Errorf("netconfig: remove route %s: %w", routePrefix(route), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // staleAddrs returns the addresses in addrs that Apply removes: global IPv6
@@ -121,37 +267,111 @@ func staleAddrs(addrs []netlink.Addr, want netip.Addr) []netlink.Addr {
 	return stale
 }
 
-// staleRoutes returns the routes in routes that Apply removes: the routes
-// it would have added, IPv6 unicast routes through the link at index in
-// the main table with the default protocol, whose destination want no
-// longer lists. Kernel routes, such as the link-local prefix, and
-// link-local and multicast destinations stay.
-func staleRoutes(routes []netlink.Route, index int, want []netip.Prefix) []netlink.Route {
-	keep := make(map[netip.Prefix]bool, len(want))
+func validInterfaceName(name string) bool {
+	// all and default are namespace-wide sysctl entries. Linux interface
+	// names cannot contain path separators, colons, or whitespace.
+	switch name {
+	case "", ".", "..", "all", "default":
+		return false
+	}
+	return len(name) < unix.IFNAMSIZ && !strings.ContainsAny(name, "/:\x00") &&
+		strings.IndexFunc(name, unicode.IsSpace) < 0
+}
+
+func validateRoutes(routes []netip.Prefix, policy RoutePolicy) error {
+	for _, p := range policy.AllowedPrefixes {
+		if !ipv6Prefix(p) {
+			return fmt.Errorf("netconfig: invalid allowed IPv6 prefix %s", p)
+		}
+	}
+	for _, p := range routes {
+		if !ipv6Prefix(p) {
+			return fmt.Errorf("netconfig: invalid IPv6 route %s", p)
+		}
+		if p.Bits() == 0 {
+			if !policy.AllowDefaultRoute {
+				return errors.New("netconfig: IPv6 default route requires explicit permission")
+			}
+			continue
+		}
+		if !prefixAllowed(p.Masked(), policy.AllowedPrefixes) {
+			return fmt.Errorf("netconfig: route %s is outside the allowed prefixes", p)
+		}
+	}
+	return nil
+}
+
+func ipv6Prefix(p netip.Prefix) bool {
+	return p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6()
+}
+
+func prefixAllowed(prefix netip.Prefix, allowed []netip.Prefix) bool {
+	for _, p := range allowed {
+		if p.Bits() <= prefix.Bits() && p.Contains(prefix.Addr()) {
+			return true
+		}
+	}
+	return false
+}
+
+func planRoutes(routes []netlink.Route, index int, want []netip.Prefix) (map[netip.Prefix]netlink.Route, []netlink.Route, error) {
+	keep := make(map[netip.Prefix]netlink.Route, len(want))
 	for _, p := range want {
-		keep[p.Masked()] = true
+		keep[p.Masked()] = netlink.Route{}
 	}
 	var stale []netlink.Route
 	for _, r := range routes {
-		if r.LinkIndex != index || r.Dst == nil || r.Family != netlink.FAMILY_V6 ||
-			r.Protocol != unix.RTPROT_BOOT || r.Type != unix.RTN_UNICAST ||
-			(r.Table != 0 && r.Table != unix.RT_TABLE_MAIN) {
+		prefix := routePrefix(r)
+		if !prefix.IsValid() {
 			continue
 		}
-		ip, ok := netip.AddrFromSlice(r.Dst.IP)
-		if !ok || !ip.Is6() || ip.Is4In6() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
-			continue
+		owned := ownedTunnelRoute(r, index)
+		previous, wanted := keep[prefix]
+		switch {
+		case wanted && (!owned || previous.LinkIndex != 0):
+			return nil, nil, fmt.Errorf("netconfig: destination %s already has a route in the main table", prefix)
+		case wanted:
+			keep[prefix] = r
+		case owned:
+			stale = append(stale, r)
 		}
-		ones, bits := r.Dst.Mask.Size()
-		if bits != 128 {
-			continue
-		}
-		if keep[netip.PrefixFrom(ip, ones).Masked()] {
-			continue
-		}
-		stale = append(stale, r)
 	}
-	return stale
+	return keep, stale, nil
+}
+
+func ownedTunnelRoute(route netlink.Route, index int) bool {
+	return route.LinkIndex == index && route.Protocol == routeProtocol && route.Type == unix.RTN_UNICAST &&
+		route.Gw == nil && len(route.MultiPath) == 0 && route.Via == nil && route.Encap == nil
+}
+
+func routePrefix(route netlink.Route) netip.Prefix {
+	if route.Family != netlink.FAMILY_V6 || route.Table != unix.RT_TABLE_MAIN {
+		return netip.Prefix{}
+	}
+	if route.Dst == nil {
+		return netip.PrefixFrom(netip.IPv6Unspecified(), 0)
+	}
+	addr, _ := netip.AddrFromSlice(route.Dst.IP)
+	ones, bits := route.Dst.Mask.Size()
+	if bits != 128 {
+		return netip.Prefix{}
+	}
+	return netip.PrefixFrom(addr, ones).Masked()
+}
+
+func installRoute(route, old *netlink.Route) error {
+	if old.LinkIndex == 0 {
+		return netlink.RouteAdd(route)
+	}
+	// Replace by deleting the owned route and adding exclusively. A
+	// concurrent route from another manager should never be overwritten.
+	if err := netlink.RouteDel(old); err != nil {
+		return err
+	}
+	if err := netlink.RouteAdd(route); err != nil {
+		return errors.Join(err, netlink.RouteAdd(old))
+	}
+	return nil
 }
 
 // ipNet converts p to a *net.IPNet.

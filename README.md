@@ -24,6 +24,9 @@ The module needs Go 1.27.4 or later. Its root package is named `connect`, so the
 
 ```go
 import (
+	"context"
+	"net/netip"
+
 	"go.datum.net/connect-go" // package connect
 	"go.datum.net/connect-go/masque"
 	"go.datum.net/connect-go/netconfig"
@@ -43,9 +46,11 @@ import (
 Build a driver for the tunnel protocol, a client around the driver, and a device for the packets. Then run the client, and apply the network it reports each time the tunnel comes up.
 
 ```go
+allowedAssignments := []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")}
 driver, err := masque.New(masque.Config{
-	Authority: "masque.example.net", // the provider's :authority, exactly as it expects it
-	VPC:       "tenant-namespace/vpc",
+	Authority:        "masque.example.net", // the provider's :authority, exactly as it expects it
+	VPC:              "tenant-namespace/vpc",
+	AssignmentPolicy: &masque.AssignmentPolicy{AllowedPrefixes: allowedAssignments},
 })
 if err != nil {
 	return err
@@ -66,11 +71,31 @@ if err != nil {
 }
 defer dev.Close()
 name, _ := dev.Name()
+policy := netconfig.RoutePolicy{
+	AllowedAddressPrefixes: allowedAssignments,
+	AllowedPrefixes:        []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/48")},
+}
 
+ctx, cancel := context.WithCancel(ctx)
+defer cancel()
 go func() {
+	var configured connect.Network
 	for ev := range client.Events() {
-		if ev.State == connect.StateUp || ev.State == connect.StateFallback {
-			_ = netconfig.Apply(name, ev.Network) // or apply ev.Network yourself
+		switch ev.State {
+		case connect.StateUp, connect.StateFallback:
+			if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
+				cancel()
+				return
+			}
+			configured = ev.Network
+		case connect.StateDown:
+			if configured.Address.IsValid() {
+				if err := netconfig.Clear(name, configured); err != nil {
+					cancel()
+					return
+				}
+				configured = connect.Network{}
+			}
 		}
 	}
 }()
@@ -79,6 +104,10 @@ go func() {
 // or connect.ErrReplaced when the tunnel can't continue.
 err = client.Run(ctx, dev)
 ```
+
+Set the allowed assignment and route prefixes from trusted local configuration to match your VPC. Configure the MASQUE driver to check the provider's assigned prefix before it forwards packets. Use `netconfig.ApplyWithPolicy` to apply the network and `netconfig.Clear` to remove it when the tunnel goes down. `netconfig.Apply` configures a locally trusted address with an empty route list.
+
+When upgrading a persistent TUN interface, recreate it or remove routes installed by the previous SDK before applying the policy. The SDK preserves unmarked routes.
 
 [`ExampleClient`](example_test.go) is the compiled, complete version of this code. [examples/tunnel](examples/tunnel/main.go) is a runnable program built the same way.
 
