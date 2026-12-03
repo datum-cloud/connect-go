@@ -42,6 +42,18 @@ type h3Session struct {
 	closeErr  error
 }
 
+// h3QUICConfig is the QUIC configuration of an HTTP/3 session. The
+// keep-alive holds an idle session open, and the idle timeout ends one
+// whose provider has gone silent.
+func h3QUICConfig() *quic.Config {
+	return &quic.Config{
+		EnableDatagrams:   true,
+		InitialPacketSize: 1350,
+		KeepAlivePeriod:   10 * time.Second,
+		MaxIdleTimeout:    30 * time.Second,
+	}
+}
+
 func dialH3(ctx context.Context, cfg Config, credential string) (Session, error) {
 	tmpl, err := cfg.template()
 	if err != nil {
@@ -49,12 +61,7 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 	}
 	dialCtx, cancelDial := context.WithTimeout(ctx, cfg.DialTimeout)
 	defer cancelDial()
-	qconn, err := quic.DialAddr(dialCtx, cfg.Endpoint, cfg.tlsConfig(http3.NextProtoH3), &quic.Config{
-		EnableDatagrams:   true,
-		InitialPacketSize: 1350,
-		KeepAlivePeriod:   10 * time.Second,
-		MaxIdleTimeout:    30 * time.Second,
-	})
+	qconn, err := quic.DialAddr(dialCtx, cfg.Endpoint, cfg.tlsConfig(http3.NextProtoH3), h3QUICConfig())
 	if err != nil {
 		return nil, fmt.Errorf("masque: QUIC dial %s: %w", cfg.Endpoint, err)
 	}

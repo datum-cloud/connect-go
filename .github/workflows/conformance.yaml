@@ -1,0 +1,60 @@
+name: Conformance
+
+# Checks connect-go against the Datum Connect SDK contract's conformance
+# scenarios: CONFORMANCE.md maps each one to the tests that prove it, and
+# this workflow runs them and reports each scenario's result in the run's
+# summary. See CONFORMANCE.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TASK_VERSION: '3.53.1'
+
+jobs:
+  conformance:
+    name: Contract scenarios
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # TestMatrix checks CONFORMANCE.md against the vendored copy of the
+      # contract; this checks that the copy is the pinned revision.
+      - name: Check the vendored contract
+        run: task conformance:contract
+
+      # Runs the whole suite with -race and writes the per-scenario report
+      # to the run's summary. Fails when any test fails or a mapped test
+      # doesn't run and pass.
+      - name: Run the conformance scenarios
+        run: task conformance
+
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance
+          path: |
+            conformance-report.md
+            conformance.out
+          retention-days: 30

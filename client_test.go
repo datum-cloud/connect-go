@@ -778,3 +778,26 @@ func TestReporterAfterRunReturns(t *testing.T) {
 		t.Errorf("Stats = %+v", s)
 	}
 }
+
+// TestReconnectsCountTunnelsThatCameUp covers the reconnect half of
+// CORE-25: a tunnel that came up and went down counts as a reconnect, and
+// an attempt that failed before coming up doesn't.
+func TestReconnectsCountTunnelsThatCameUp(t *testing.T) {
+	failBeforeUp := func(context.Context, Credential, core.Reporter) error {
+		return errors.New("dial: connection refused")
+	}
+	dropAfterUp := func(_ context.Context, _ Credential, r core.Reporter) error {
+		r.Up(testNetwork, Path{Transport: "h3"})
+		return errors.New("tunnel read: connection reset")
+	}
+	d := &fakeDriver{steps: []step{failBeforeUp, failBeforeUp, dropAfterUp, upAndWait(Path{Transport: "h3"})}}
+	c := newTestClient(t, d, &seqSource{creds: []Credential{BearerToken("t")}})
+	run(t.Context(), c)
+
+	waitState(t, c, StateUp)
+	waitState(t, c, StateDown)
+	waitState(t, c, StateUp)
+	if got := c.Stats().Reconnects; got != 1 {
+		t.Errorf("Reconnects = %d, want 1: only the tunnel that came up counts", got)
+	}
+}
