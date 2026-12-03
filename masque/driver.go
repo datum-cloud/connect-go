@@ -47,7 +47,7 @@ type dialFunc func(ctx context.Context, cfg Config, transport Transport, token s
 // outlives each Run so that packets read during a reconnect reach the next
 // Run instead of being dropped. Call Close once the Client's Run has
 // returned to stop it; the device itself stays open and is the caller's to
-// close.
+// close. Close releases the reader of a packetio.Device at once.
 type Driver struct {
 	cfg     Config
 	dial    dialFunc
@@ -73,9 +73,11 @@ func New(cfg Config) (*Driver, error) {
 
 // Close stops the Driver's device reader and releases the packets it
 // holds. It does not close the device. A reader blocked in a device Read
-// exits once that Read returns, which closing the device makes it do. A
-// Run in progress ends with an error. Run must not be called after Close;
-// it returns an error if it is. Close always returns nil.
+// exits once that Read returns, which closing the device makes it do; a
+// device with a ReadContext method, such as a packetio.Device, is released
+// at once and stays usable. A Run in progress ends with an error. Run must
+// not be called after Close; it returns an error if it is. Close always
+// returns nil.
 func (d *Driver) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
