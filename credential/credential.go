@@ -51,11 +51,21 @@ func (e Env) Credential(context.Context) (connect.Credential, error) {
 }
 
 // Func adapts a function to a connect.CredentialSource, for a bearer token
-// that application code supplies, such as one from the OS keychain.
+// that application code supplies, such as one from the OS keychain. An
+// empty or blank bearer token is an error, as from every other source.
 type Func func(ctx context.Context) (connect.Credential, error)
 
 // Credential implements connect.CredentialSource.
-func (f Func) Credential(ctx context.Context) (connect.Credential, error) { return f(ctx) }
+func (f Func) Credential(ctx context.Context) (connect.Credential, error) {
+	cred, err := f(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tok, ok := cred.(connect.BearerToken); ok && strings.TrimSpace(string(tok)) == "" {
+		return nil, errors.New("credential: empty bearer token")
+	}
+	return cred, nil
+}
 
 func bearer(s string) (connect.Credential, error) {
 	s = strings.TrimSpace(s)

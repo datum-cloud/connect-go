@@ -54,3 +54,18 @@ func TestFunc(t *testing.T) {
 		t.Errorf("Func = %v, %v; want the app's token", got, err)
 	}
 }
+
+// TestEmptyIsAnErrorFromEverySource covers CRED-03 for the sources
+// TestEmptyIsAnError doesn't: an environment variable that is set but
+// blank, and a callback that returns an empty token. The grant sources are
+// covered by the masque package's TestGrantSources.
+func TestEmptyIsAnErrorFromEverySource(t *testing.T) {
+	t.Setenv("CONNECT_TEST_BLANK", " \n")
+	if _, err := Env("CONNECT_TEST_BLANK").Credential(context.Background()); err == nil {
+		t.Error("a blank environment variable was accepted")
+	}
+	src := Func(func(context.Context) (connect.Credential, error) { return connect.BearerToken(""), nil })
+	if _, err := src.Credential(context.Background()); err == nil {
+		t.Error("an empty token from the callback was accepted")
+	}
+}
