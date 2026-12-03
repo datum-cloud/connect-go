@@ -313,6 +313,32 @@ func reply(b []byte) []byte {
 	return b
 }
 
+// A session whose routes did not arrive within the grace period starts with
+// none, and treats the first advertisement that arrives later as the initial
+// one rather than as a change.
+func TestH2FirstRoutesAfterGraceAreInitial(t *testing.T) {
+	s := &h2Session{done: make(chan struct{}), haveRt: make(chan struct{})}
+	if err := s.finishNetwork(t.Context()); err != nil {
+		t.Fatalf("finishNetwork after the grace period: %v", err)
+	}
+	if len(s.network.Routes) != 0 {
+		t.Fatalf("network has %d routes before any advertisement, want 0", len(s.network.Routes))
+	}
+	ranges := []ipRange{{start: netip.MustParseAddr("fd20::"), end: netip.MustParseAddr("fd20::ffff")}}
+	if err := s.acceptRoutes(ranges); err != nil {
+		t.Fatalf("first advertisement: %v", err)
+	}
+	if len(s.ranges) != 1 {
+		t.Errorf("recorded %d ranges, want 1", len(s.ranges))
+	}
+	if err := s.acceptRoutes(ranges); err != nil {
+		t.Errorf("repeated advertisement: %v", err)
+	}
+	if err := s.acceptRoutes(nil); !errors.Is(err, errNetworkChanged) {
+		t.Errorf("changed advertisement: %v, want network changed", err)
+	}
+}
+
 // validICMPv6Checksum checks the ICMPv6 checksum of the IPv6 packet b.
 func validICMPv6Checksum(b []byte) bool {
 	body := b[ipv6HeaderLen:]
