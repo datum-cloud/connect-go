@@ -97,7 +97,9 @@ func dialH2(ctx context.Context, cfg Config, credential string) (Session, error)
 }
 
 // readLoop parses capsules until the stream ends: packets go to the packet
-// channel, address assignments and routes to the session's network.
+// channel, address assignments and routes to the session's network. A
+// malformed or oversized capsule ends the session; capsules of unknown types
+// and datagrams on contexts other than 0 are dropped.
 func (s *h2Session) readLoop(cr *capsuleReader) {
 	var addrOnce, rtOnce sync.Once
 	for {
@@ -106,13 +108,14 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 			s.fail(err)
 			return
 		}
-		if v == nil {
-			continue
-		}
 		switch typ {
 		case capsuleDatagram:
 			id, pkt, err := parseDatagram(v)
-			if err != nil || id != 0 {
+			if err != nil {
+				s.fail(err)
+				return
+			}
+			if id != 0 {
 				continue // unknown contexts, such as MTU probes, are dropped
 			}
 			select {
@@ -123,7 +126,7 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 		case capsuleAddressAssign:
 			prefixes, err := parseAddressAssign(v)
 			if err != nil {
-				s.fail(err)
+				s.fail(fmt.Errorf("%w: %w", errMalformedCapsule, err))
 				return
 			}
 			for _, p := range prefixes {
@@ -138,7 +141,7 @@ func (s *h2Session) readLoop(cr *capsuleReader) {
 		case capsuleRouteAdvertisement:
 			ranges, err := parseRouteAdvertisement(v)
 			if err != nil {
-				s.fail(err)
+				s.fail(fmt.Errorf("%w: %w", errMalformedCapsule, err))
 				return
 			}
 			s.nmu.Lock()
