@@ -51,7 +51,7 @@ func main() {
 	os.Exit(run())
 }
 
-func run() int {
+func run() (exitCode int) {
 	var f cli.Flags
 	fs := flag.NewFlagSet("tunnel", flag.ExitOnError)
 	f.Register(fs)
@@ -113,7 +113,22 @@ func run() int {
 
 	commandStarted := false
 	commandDone := make(chan int, 1)
+	// configuredNetwork is the last network handed to netconfig, including
+	// one whose apply failed part way. The deferred Clear below removes it on
+	// every way out of run. It runs after the tunnel has stopped and before
+	// the device closes.
 	var configuredNetwork connect.Network
+	defer func() {
+		if !configuredNetwork.Address.IsValid() {
+			return
+		}
+		if err := netconfig.Clear(name, configuredNetwork); err != nil {
+			log.Error("clear network", "err", err)
+			if exitCode == 0 {
+				exitCode = exitSetup
+			}
+		}
+	}()
 	stopTunnel := func() {
 		cancel()
 		if commandStarted {
