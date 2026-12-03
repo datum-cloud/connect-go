@@ -62,9 +62,10 @@ tasks:
       write the library's coverage to coverage.out
     vars:
       # The library packages, so a test in one package counts toward
-      # another's coverage. The example programs aren't part of the SDK.
+      # another's coverage. The example programs and the conformance
+      # tooling aren't part of the SDK.
       COVERPKG:
-        sh: go list ./... | grep -v /examples | paste -sd, -
+        sh: go list ./... | grep -v -e /examples -e /internal/conformance | paste -sd, -
     cmds:
       - go test -race -covermode=atomic -coverpkg={{.COVERPKG}} -coverprofile=coverage.out ./...
 
@@ -79,6 +80,29 @@ tasks:
       # whatever sudo's environment policy, and -v shows that the tests ran
       # rather than skipped.
       - go test -exec 'sudo env CONNECT_PRIVILEGED_TESTS=1' -race -count=1 -v ./tun ./netconfig
+
+  conformance:
+    desc: >-
+      Run the test suite and report each SDK contract scenario in
+      CONFORMANCE.md with its tests' results, in conformance-report.md.
+      Fails when any test fails or a mapped test doesn't run and pass
+    # The report's exit status, not tee's.
+    set: [pipefail]
+    cmds:
+      # Write the events to a file rather than piping them, so the report
+      # still runs, and says what failed, when go test fails.
+      - go test -race -count=1 -json ./... > conformance.out || true
+      - go run ./internal/conformance/cmd/report -revision "{{.REVISION}}" < conformance.out | tee conformance-report.md
+    vars:
+      REVISION:
+        sh: git rev-parse --short=12 HEAD 2>/dev/null || true
+
+  conformance:contract:
+    desc: >-
+      Check that internal/conformance/testdata/contract.md is the SDK
+      contract at the revision connect-go pins
+    cmds:
+      - curl -fsSL "$(go run ./internal/conformance/cmd/report -contract-url)" | cmp - internal/conformance/testdata/contract.md
 
   coverage:
     desc: Show coverage per function and in total, from the last task test

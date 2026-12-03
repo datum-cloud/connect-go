@@ -34,6 +34,7 @@ coverage.*
 *.prof
 *.pprof
 *.trace
+/conformance-report.md
 go.work
 go.work.sum
 
