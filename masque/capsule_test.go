@@ -6,6 +6,7 @@ package masque
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/netip"
 	"testing"
@@ -64,8 +65,8 @@ func TestCapsuleRoundTrip(t *testing.T) {
 	if err != nil || len(ranges) != 1 {
 		t.Fatalf("ROUTE_ADVERTISEMENT = %v, %v", ranges, err)
 	}
-	if got := rangesToPrefixes(ranges); len(got) != 1 || got[0] != netip.MustParsePrefix("fd00:0:1::/64") {
-		t.Fatalf("routes = %v, want [fd00:0:1::/64]", got)
+	if got, err := rangesToPrefixes(ranges); err != nil || len(got) != 1 || got[0] != netip.MustParsePrefix("fd00:0:1::/64") {
+		t.Fatalf("routes = %v, %v, want [fd00:0:1::/64]", got, err)
 	}
 
 	if _, _, err := cr.next(); err != io.EOF {
@@ -78,6 +79,16 @@ func TestCapsuleTruncated(t *testing.T) {
 	cr := newCapsuleReader(bytes.NewReader(full[:len(full)-1]))
 	if _, _, err := cr.next(); err != io.ErrUnexpectedEOF {
 		t.Fatalf("truncated capsule = %v, want unexpected EOF", err)
+	}
+}
+
+func TestCapsuleReaderRejectsOversized(t *testing.T) {
+	// Only the header: an oversized capsule fails before its value is read.
+	hdr := quicvarint.Append(nil, capsuleDatagram)
+	hdr = quicvarint.Append(hdr, maxCapsuleValue+1)
+	cr := newCapsuleReader(bytes.NewReader(hdr))
+	if _, _, err := cr.next(); !errors.Is(err, errMalformedCapsule) {
+		t.Fatalf("oversized capsule = %v, want errMalformedCapsule", err)
 	}
 }
 

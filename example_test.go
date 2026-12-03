@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/credential"
@@ -21,10 +22,13 @@ import (
 // interface, keeps the tunnel up, and applies the assigned network to the
 // interface every time the tunnel comes up.
 func ExampleClient() {
+	allowedAssignments := []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")}
 	client, err := connect.New(connect.Config{
 		MASQUE: masque.Config{
 			Authority: "masque.example.net",
 			VPC:       "example-namespace/example-vpc",
+			// Accept only an assignment inside the VPC's own prefix.
+			AssignmentPolicy: &masque.AssignmentPolicy{AllowedPrefixes: allowedAssignments},
 		},
 		Credential: masque.GrantFile("grant.json"), // reread on every attempt
 	})
@@ -41,20 +45,38 @@ func ExampleClient() {
 		log.Fatal(err)
 	}
 
+	policy := netconfig.RoutePolicy{
+		AllowedAddressPrefixes: allowedAssignments,
+		AllowedPrefixes:        []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/48")},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
+		var configured connect.Network
 		for ev := range client.Events() {
 			switch ev.State {
 			case connect.StateUp, connect.StateFallback:
-				if err := netconfig.Apply(name, ev.Network); err != nil {
+				if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 					log.Print(err)
+					cancel()
+					return
 				}
+				configured = ev.Network
 			case connect.StateDown:
+				if configured.Address.IsValid() {
+					if err := netconfig.Clear(name, configured); err != nil {
+						log.Print(err)
+						cancel()
+						return
+					}
+					configured = connect.Network{}
+				}
 				log.Printf("reconnecting: %v", ev.Err)
 			}
 		}
 	}()
 
-	err = client.Run(context.Background(), dev)
+	err = client.Run(ctx, dev)
 	switch {
 	case errors.Is(err, connect.ErrRevoked):
 		log.Fatal("sign in again: ", err)

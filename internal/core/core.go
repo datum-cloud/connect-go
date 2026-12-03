@@ -88,7 +88,8 @@ type Reporter interface {
 	// Up reports that the tunnel is forwarding, with the network it was
 	// assigned and the path it took. A driver may call it more than once
 	// in a Run, for example when it moves a live tunnel from a fallback
-	// path back to the preferred one; each call emits an Up or Fallback
+	// path back to the preferred one, or when the provider's first routes
+	// arrive after the tunnel came up; each call emits an Up or Fallback
 	// event with the current network and path. The backoff's stable
 	// session window is measured from the first Up of a Run.
 	Up(nw Network, path Path)

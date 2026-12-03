@@ -155,6 +155,32 @@ func waitErr(t *testing.T, ch <-chan error, d time.Duration, what string) error 
 	}
 }
 
+func TestH2SendCreditTimeout(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	stream := &h2Stream{
+		conn:          conn,
+		connWin:       65535,
+		windowChanged: make(chan struct{}),
+		done:          make(chan struct{}),
+		writeTimeout:  20 * time.Millisecond,
+	}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := stream.Write([]byte("packet"))
+		wrote <- err
+	}()
+	if err := waitErr(t, wrote, time.Second, "Write"); !errors.Is(err, errH2FlowControlTimeout) {
+		t.Fatalf("Write: %v, want send credit timeout", err)
+	}
+	select {
+	case <-stream.done:
+	default:
+		t.Fatal("stream still open after timeout")
+	}
+}
+
 // stalledWrite opens a stream to a peer that grants a large window and
 // then stops reading, and starts a Write large enough to fill the socket.
 func stalledWrite(t *testing.T, timing h2Timing) (*h2Stream, <-chan error) {

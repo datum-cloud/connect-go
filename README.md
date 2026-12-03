@@ -24,6 +24,9 @@ The module needs Go 1.27.4 or later. Its root package is named `connect`, so the
 
 ```go
 import (
+	"context"
+	"net/netip"
+
 	"go.datum.net/connect-go" // package connect
 	"go.datum.net/connect-go/masque"
 	"go.datum.net/connect-go/netconfig"
@@ -47,6 +50,10 @@ client, err := connect.New(connect.Config{
 	MASQUE: masque.Config{
 		Authority: "masque.example.net", // the provider's :authority, exactly as it expects it
 		VPC:       "example-namespace/example-vpc",
+		// Accept only an assignment inside the VPC's own prefix.
+		AssignmentPolicy: &masque.AssignmentPolicy{
+			AllowedPrefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:2::/48")},
+		},
 	},
 	Credential: masque.GrantFile("grant.json"), // reread on every attempt, so rotation works
 })
@@ -60,11 +67,31 @@ if err != nil {
 }
 defer dev.Close() // Run leaves the device open; close it after Run returns
 name, _ := dev.Name()
+policy := netconfig.RoutePolicy{
+	AllowedAddressPrefixes: allowedAssignments,
+	AllowedPrefixes:        []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/48")},
+}
 
+ctx, cancel := context.WithCancel(ctx)
+defer cancel()
 go func() {
+	var configured connect.Network
 	for ev := range client.Events() {
-		if ev.State == connect.StateUp || ev.State == connect.StateFallback {
-			_ = netconfig.Apply(name, ev.Network) // or apply ev.Network yourself
+		switch ev.State {
+		case connect.StateUp, connect.StateFallback:
+			if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
+				cancel()
+				return
+			}
+			configured = ev.Network
+		case connect.StateDown:
+			if configured.Address.IsValid() {
+				if err := netconfig.Clear(name, configured); err != nil {
+					cancel()
+					return
+				}
+				configured = connect.Network{}
+			}
 		}
 	}
 }()
@@ -73,6 +100,10 @@ go func() {
 // or connect.ErrReplaced when the tunnel can't continue.
 err = client.Run(ctx, dev)
 ```
+
+Set the allowed assignment and route prefixes from trusted local configuration to match your VPC. Configure the MASQUE driver to check the provider's assigned prefix before it forwards packets. Use `netconfig.ApplyWithPolicy` to apply the network and `netconfig.Clear` to remove it when the tunnel goes down. `netconfig.Apply` configures a locally trusted address with an empty route list.
+
+When upgrading a persistent TUN interface, recreate it or remove routes installed by the previous SDK before applying the policy. The SDK preserves unmarked routes.
 
 [`ExampleClient`](example_test.go) is the compiled, complete version of this code. [examples/tunnel](examples/tunnel/main.go) is a runnable program built the same way.
 
@@ -91,6 +122,7 @@ What the client gives you:
 | [`connect-go/masque`](masque/doc.go) | The MASQUE CONNECT-IP tunnel's `Config`: HTTP/3, falling back to HTTP/2 and moving back to HTTP/3 without a reconnect. `Dial` opens one session without a client; `GrantFile` and `GrantEnv` read the grant authority's credential JSON |
 | [`connect-go/credential`](credential/credential.go) | Bearer token sources: `Static`, `File` (reread on every attempt), `Env` and `Func` |
 | [`connect-go/tun`](tun/tun.go) | Opens a `Device` on a TUN interface (`Create`), or on a descriptor that an OS VPN framework hands over (`FromFD`) |
+| [`connect-go/packetio`](packetio/packetio.go) | A `Device` without an interface: the application hands packets in with `SendPacket` and takes them out with `ReceivePacket`, as a mobile VPN extension with a packet flow needs |
 | [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
 | [`connect-go/masque/masquetest`](masque/masquetest/provider.go) | An in-process MASQUE provider for your tests. It speaks real CONNECT-IP over HTTP/3 and HTTP/2 on localhost, and can refuse HTTP/3, rotate its token and end sessions |
 

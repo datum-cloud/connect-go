@@ -5,12 +5,12 @@
 package masque
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	connect "go.datum.net/connect-go/internal/core"
 )
@@ -24,16 +24,28 @@ type Grant struct {
 	VPC string `json:"vpc"`
 }
 
-// ParseGrant reads b as grant JSON, or as a bare credential when it doesn't
-// start with "{".
+// errEmptyCredential reports a credential source that holds no credential.
+var errEmptyCredential = errors.New("masque: empty credential")
+
+// ParseGrant reads b, trimmed of surrounding whitespace, as grant JSON when
+// it is a JSON object, and as a bare credential otherwise. A grant must carry
+// a non-empty credential, and empty text is an error.
 func ParseGrant(b []byte) (Grant, error) {
-	s := strings.TrimSpace(string(b))
-	if !strings.HasPrefix(s, "{") {
-		return Grant{Credential: s}, nil
+	s := bytes.TrimSpace(b)
+	if len(s) == 0 {
+		return Grant{}, errEmptyCredential
+	}
+	if s[0] != '{' || !json.Valid(s) {
+		return Grant{Credential: string(s)}, nil
 	}
 	var g Grant
-	if err := json.Unmarshal([]byte(s), &g); err != nil {
+	if err := json.Unmarshal(s, &g); err != nil {
+		// s is valid JSON, so this is a type error, which names the
+		// field but not its value.
 		return Grant{}, fmt.Errorf("masque: grant JSON: %w", err)
+	}
+	if g.Credential == "" {
+		return Grant{}, errors.New("masque: grant has no credential")
 	}
 	return g, nil
 }
@@ -85,7 +97,7 @@ func (e GrantEnv) Grant() (Grant, error) {
 
 func token(g Grant) (connect.Credential, error) {
 	if g.Credential == "" {
-		return nil, errors.New("masque: empty credential")
+		return nil, errEmptyCredential
 	}
 	return connect.BearerToken(g.Credential), nil
 }

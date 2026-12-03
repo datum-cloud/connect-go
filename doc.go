@@ -25,4 +25,12 @@
 //
 // [Device] is an alias for the wireguard-go library's tun.Device, so
 // importing this package also compiles that library's TUN support.
+//
+// # Contract version
+//
+// This package targets the Datum Connect SDK contract 0.1, the version
+// [ContractVersion] reports at run time. The contract defines the client's
+// states, credentials and MASQUE wire behavior; see [the pinned contract].
+//
+// [the pinned contract]: https://github.com/datum-cloud/enhancements/blob/1f635f65b2e8aaac49bb3c187aec39b94cd3163f/enhancements/networking/connectors/sdks/contract.md
 package connect

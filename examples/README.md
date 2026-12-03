@@ -4,7 +4,7 @@ Two complete programs that show how to build a client with the `go.datum.net/con
 
 | Example | What it shows | Needs |
 |---------|---------------|-------|
-| [tunnel](tunnel/main.go) | A VPN-style client, the shape datum-connect takes: `connect.New` for the client, built from a `masque.Config`, `tun.Create` for the device, an `Events` loop that applies each network with `netconfig.Apply`, and the errors that end `Run`. It can run one command once the tunnel is up | Linux, root (or `CAP_NET_ADMIN`), `/dev/net/tun` |
+| [tunnel](tunnel/main.go) | A VPN-style client, the shape datum-connect takes: `connect.New` for the client, built from a `masque.Config`, `tun.Create` for the device, an `Events` loop that applies each network with `netconfig.ApplyWithPolicy`, and the errors that end `Run`. It can run one command once the tunnel is up | Linux, root (or `CAP_NET_ADMIN`), `/dev/net/tun` |
 | [probe](probe/main.go) | One MASQUE session without a client or TUN: `masque.Dial` on each transport, then ICMPv6 echo requests through `Session.WritePacket` and replies from `Session.ReadPacket`. The quickest check of a provider and a credential | No root and no TUN interface |
 
 [internal/cli](internal/cli/cli.go) holds the flags both share. It is example code, not part of the SDK's API.
@@ -16,17 +16,17 @@ Copy `.env.example` in the repository root to `.env` and fill it in. The `exampl
 ```sh
 task example:probe                                    # ping MASQUE_PROBE_TO through one session
 task example:tunnel                                   # join the VPC; Ctrl-C to leave
-task example:tunnel -- curl -sS "http://[fd20::1]/"   # one command through the tunnel, then exit with its status
+task example:tunnel -- curl -sS "http://[2001:db8:1::1]/" # exit with the command's status
 ```
 
-`example:tunnel` compiles as you and runs the program with `sudo -E`, so the Go caches never end up owned by root. Without the Taskfile:
+`example:tunnel` compiles as you and starts the tunnel with `sudo -E`. The command after `--` runs as the invoking user and receives only a standard `PATH`. If the tunnel goes down, the example stops the direct child before removing routes. Commands that start background processes manage those processes themselves.
 
 ```sh
 go run ./examples/probe -to <workload IPv6 address>
 go run -exec 'sudo -E' ./examples/tunnel -- ping -c 3 <workload IPv6 address>
 ```
 
-The tunnel example creates the TUN interface `masque0`, enables IPv6 on it, and routes the VPC's destinations through it, so while it runs any process on the host reaches gVPC workloads directly.
+Set `MASQUE_ALLOWED_ADDRESSES` to the prefixes that may contain the provider's full client assignment, and `MASQUE_ALLOWED_ROUTES` to the VPC prefixes you intend to route. The example creates `masque0` and applies the network only when local policy permits it. Any process in the same network namespace can then reach the routed workloads.
 
 ## Configure
 
@@ -45,6 +45,8 @@ Every flag also reads an environment variable.
 | `-h3-retry`        | `MASQUE_H3_RETRY`        | After falling back to HTTP/2, how long to wait before moving back to HTTP/3 without a reconnect. Default `30s`; a negative value turns it off (tunnel only) |
 | `-log-level`       | `MASQUE_LOG_LEVEL`       | `debug`, `info` (default), `warn` or `error`                                                                                                              |
 | `-tun`             | `MASQUE_TUN`             | TUN interface name, default `masque0` (tunnel only)                                                                                                       |
+| `-allow-address`   | `MASQUE_ALLOWED_ADDRESSES` | Comma-separated IPv6 prefixes that can contain the full client assignment (tunnel only). |
+| `-allow-route`     | `MASQUE_ALLOWED_ROUTES`  | Comma-separated IPv6 prefixes the provider may route. The entry `::/0` opts into the default route only (tunnel only). |
 | `-to`              | `MASQUE_PROBE_TO`        | IPv6 address to ping (probe only)                                                                                                                         |
 
 The `example:*` tasks also accept the older `.env` names `GRANT_FILE` and `CA_FILE` for `MASQUE_CREDENTIAL_FILE` and `MASQUE_CA_FILE`.
@@ -79,7 +81,7 @@ Pass it as `-ca` / `MASQUE_CA_FILE`. It isn't secret: it only lets the client ve
 | Code  | Meaning                                                      |
 |-------|--------------------------------------------------------------|
 | 0     | Stopped by a signal, or the command after `--` succeeded     |
-| 1     | The TUN or network setup failed                              |
+| 1     | The TUN or network setup failed, or the tunnel dropped during a command |
 | 2     | Bad flags or configuration                                   |
 | 3     | The provider refused the credential, even after rereading it |
 | 4     | Another session took over the connector                      |

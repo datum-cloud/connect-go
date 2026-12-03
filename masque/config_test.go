@@ -7,6 +7,7 @@ package masque
 import (
 	"crypto/tls"
 	"errors"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -141,5 +142,36 @@ func TestConfigHasNoVerificationField(t *testing.T) {
 		if f.Type.Kind() == reflect.Bool || strings.Contains(name, "insecure") || strings.Contains(name, "verify") {
 			t.Errorf("Config.%s (%s) is exported; verification must stay behind InsecureSkipVerifyForTesting", f.Name, f.Type)
 		}
+	}
+}
+
+func TestConfigAssignmentPrefixes(t *testing.T) {
+	prefix := netip.MustParsePrefix("2001:db8:1::/64")
+	input := []netip.Prefix{prefix}
+	cfg, err := (Config{Authority: "example.com", VPC: "ns/net", AssignmentPolicy: &AssignmentPolicy{AllowedPrefixes: input}}).withDefaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input[0] = netip.MustParsePrefix("2001:db8:2::/64")
+	if got := cfg.AssignmentPolicy.AllowedPrefixes[0]; got != prefix {
+		t.Errorf("configured prefix changed to %s, want %s", got, prefix)
+	}
+	if _, err := newDriver(Config{Authority: "example.com", VPC: "ns/net", AssignmentPolicy: &AssignmentPolicy{}}); !errors.Is(err, connect.ErrInvalidConfig) {
+		t.Errorf("newDriver(empty assignment policy) = %v, want ErrInvalidConfig", err)
+	}
+
+	badPrefixes := []netip.Prefix{
+		{},
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("::ffff:192.0.2.0/120"),
+		netip.MustParsePrefix("2001:db8:1::1/64"),
+	}
+	for _, bad := range badPrefixes {
+		t.Run(bad.String(), func(t *testing.T) {
+			cfg := Config{Authority: "example.com", VPC: "ns/net", AssignmentPolicy: &AssignmentPolicy{AllowedPrefixes: []netip.Prefix{prefix, bad}}}
+			if _, err := newDriver(cfg); !errors.Is(err, connect.ErrInvalidConfig) {
+				t.Errorf("newDriver(assignment policy entry %s) = %v, want ErrInvalidConfig", bad, err)
+			}
+		})
 	}
 }

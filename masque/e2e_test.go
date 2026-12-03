@@ -80,6 +80,47 @@ func TestDialAssignsNetworkAndForwards(t *testing.T) {
 	}
 }
 
+func TestDialAssignmentPolicy(t *testing.T) {
+	assigned := netip.MustParsePrefix("2001:db8:1::/96")
+	p := masquetest.New(t, masquetest.Options{Prefix: assigned})
+	tests := []struct {
+		name    string
+		allowed netip.Prefix
+		ready   bool
+	}{
+		{"containing prefix", netip.MustParsePrefix("2001:db8:1::/64"), true},
+		{"matching prefix", assigned, true},
+		{"assigned address only", netip.MustParsePrefix("2001:db8:1::1/128"), false},
+		{"different prefix", netip.MustParsePrefix("2001:db8:2::/64"), false},
+	}
+	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+		for _, tt := range tests {
+			t.Run(string(transport)+"/"+tt.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				cfg := p.Config()
+				cfg.AssignmentPolicy = &masque.AssignmentPolicy{AllowedPrefixes: []netip.Prefix{tt.allowed}}
+				sess, err := masque.Dial(ctx, cfg, transport, p.Token())
+				if sess != nil {
+					defer sess.Close()
+				}
+				if !tt.ready {
+					if sess != nil || err == nil || !strings.Contains(err.Error(), "outside the assignment policy") {
+						t.Fatalf("Dial = (%v, %v), want assignment policy rejection", sess, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := sess.Network().Prefix; got != assigned {
+					t.Errorf("prefix = %s, want %s", got, assigned)
+				}
+			})
+		}
+	}
+}
+
 func TestDialRefusals(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
 	tests := []struct {
@@ -274,6 +315,46 @@ func TestFallbackToHTTP2(t *testing.T) {
 	}
 }
 
+// Routes the provider advertises after the route grace period reach the
+// caller in a second Up event on the same session, and traffic to them
+// flows without a reconnect.
+func TestLateRoutesReachTheCaller(t *testing.T) {
+	tests := []struct {
+		name  string
+		opts  masquetest.Options
+		state connect.State
+	}{
+		{"HTTP/3", masquetest.Options{}, connect.StateUp},
+		{"HTTP/2", masquetest.Options{DisableHTTP3: true}, connect.StateFallback},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.opts.RouteDelay = 3 * time.Second // past the 2s route grace period
+			p := masquetest.New(t, tt.opts)
+			cfg := p.Config()
+			cfg.H3Retry = -1
+			h := start(t, cfg, credential.Static(p.Token()))
+
+			first, next := h.wait(t, 0, isState(tt.state))
+			if len(first.Network.Routes) != 0 {
+				t.Fatalf("first %s event has routes %v, want none before the advertisement", tt.state, first.Network.Routes)
+			}
+			late, _ := h.wait(t, next, isState(tt.state))
+			if !slices.Equal(late.Network.Routes, masquetest.DefaultRoutes) {
+				t.Fatalf("second %s event has routes %v, want %v", tt.state, late.Network.Routes, masquetest.DefaultRoutes)
+			}
+			if late.Network.Address != first.Network.Address {
+				t.Errorf("address changed from %s to %s", first.Network.Address, late.Network.Address)
+			}
+			h.ping(t, late.Network.Address, 1)
+			if s := h.client.Stats(); s.Reconnects != 0 {
+				t.Errorf("Reconnects = %d, want 0: late routes must not end the session", s.Reconnects)
+			}
+		})
+	}
+}
+
 func TestProviderSeesMoveBackToHTTP3(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
 	p.RefuseHTTP3(http.StatusServiceUnavailable)
@@ -315,6 +396,33 @@ func TestReconnectsAfterProviderEndsSession(t *testing.T) {
 		t.Errorf("prefix after reconnect = %s", up.Network.Prefix)
 	}
 	h.ping(t, up.Network.Address, 1)
+}
+
+// TestMalformedCapsuleReconnects covers MASQUE-18: a malformed capsule ends
+// the session, and the client reports down and reconnects.
+func TestMalformedCapsuleReconnects(t *testing.T) {
+	p := masquetest.New(t, masquetest.Options{DisableHTTP3: true})
+	cfg := p.Config()
+	cfg.H3Retry = -1 // stay on HTTP/2 for this test
+	h := start(t, cfg, credential.Static(p.Token()))
+
+	_, next := h.wait(t, 0, isState(connect.StateFallback))
+	// A DATAGRAM capsule (type 0) with an empty value: no context ID.
+	if err := p.SendCapsule([]byte{0x00, 0x00}); err != nil {
+		t.Fatalf("SendCapsule: %v", err)
+	}
+	down, next := h.wait(t, next, isState(connect.StateDown))
+	if down.Err == nil || !strings.Contains(down.Err.Error(), "malformed capsule") {
+		t.Errorf("Down error = %v, want a malformed capsule", down.Err)
+	}
+	fb, _ := h.wait(t, next, isState(connect.StateFallback))
+	if got := p.Admitted(); !slices.Equal(got, []string{"h2", "h2"}) {
+		t.Errorf("provider admitted %v, want [h2 h2]", got)
+	}
+	if got := h.client.Stats().Reconnects; got != 1 {
+		t.Errorf("Reconnects = %d, want 1", got)
+	}
+	h.ping(t, fb.Network.Address, 1)
 }
 
 func TestRotatedCredentialIsRefetched(t *testing.T) {

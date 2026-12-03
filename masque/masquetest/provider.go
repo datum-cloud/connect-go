@@ -69,6 +69,9 @@ type Options struct {
 	Prefix netip.Prefix
 	// Routes are the destinations it advertises.
 	Routes []netip.Prefix
+	// RouteDelay holds the route advertisement back this long after the
+	// address assignment, while the session forwards packets.
+	RouteDelay time.Duration
 	// DisableHTTP3 leaves the UDP port unanswered, as if UDP were blocked,
 	// so only HTTP/2 works.
 	DisableHTTP3 bool
@@ -97,9 +100,28 @@ type Provider struct {
 	h2Conns  map[net.Conn]struct{}
 }
 
+// delayed runs advertise now, or after RouteDelay in the background, where a
+// failure is ignored: the session's own reads and writes see the same end.
+func (p *Provider) delayed(ctx context.Context, advertise func() error) error {
+	if p.opts.RouteDelay <= 0 {
+		return advertise()
+	}
+	go func() {
+		t := time.NewTimer(p.opts.RouteDelay)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			_ = advertise()
+		case <-ctx.Done():
+		}
+	}()
+	return nil
+}
+
 // session is one admitted CONNECT-IP request.
 type session struct {
-	end func()
+	end  func()
+	send func([]byte) error // writes raw capsule bytes; nil over HTTP/3
 }
 
 // New starts a provider on a localhost port and stops it when tb's test
@@ -219,6 +241,23 @@ func (p *Provider) EndSession() {
 	}
 }
 
+// SendCapsule writes raw, which may be any bytes, unmodified to the open
+// HTTP/2 session's stream. It is a test fixture hook for sending capsules
+// the provider never would, such as malformed or oversized ones.
+// It fails when no session is open or the session uses HTTP/3.
+func (p *Provider) SendCapsule(raw []byte) error {
+	p.mu.Lock()
+	s := p.current
+	p.mu.Unlock()
+	if s == nil {
+		return errors.New("masquetest: no open session")
+	}
+	if s.send == nil {
+		return errors.New("masquetest: SendCapsule needs an HTTP/2 session")
+	}
+	return s.send(raw)
+}
+
 // Close stops the provider and ends every session.
 func (p *Provider) Close() {
 	p.EndSession()
@@ -252,8 +291,8 @@ func (p *Provider) admit(r *http.Request) int {
 }
 
 // register makes s the connector's session and ends the one it replaces.
-func (p *Provider) register(transport string, end func()) *session {
-	s := &session{end: end}
+func (p *Provider) register(transport string, end func(), send func([]byte) error) *session {
+	s := &session{end: end, send: send}
 	p.mu.Lock()
 	old := p.current
 	p.current = s
@@ -299,7 +338,7 @@ func (p *Provider) serveH3(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	s := p.register("h3", func() { _ = conn.Close() })
+	s := p.register("h3", func() { _ = conn.Close() }, nil)
 	defer p.unregister(s)
 	defer conn.Close()
 
@@ -310,7 +349,8 @@ func (p *Provider) serveH3(w http.ResponseWriter, r *http.Request) {
 	for _, rt := range p.opts.Routes {
 		routes = append(routes, connectip.IPRoute{StartIP: rt.Masked().Addr(), EndIP: lastAddr(rt)})
 	}
-	if err := conn.AdvertiseRoute(routes); err != nil {
+	advertise := func() error { return conn.AdvertiseRoute(routes) }
+	if p.delayed(r.Context(), advertise) != nil {
 		return
 	}
 	buf := make([]byte, 65535)
@@ -381,22 +421,39 @@ func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	s := p.register("h2", cancel)
-	defer p.unregister(s)
-
-	var wmu sync.Mutex
+	// write fails once the handler is returning, as w must not be used
+	// after it returns.
+	var (
+		wmu   sync.Mutex
+		ended bool
+	)
+	defer func() {
+		wmu.Lock()
+		ended = true
+		wmu.Unlock()
+	}()
 	write := func(b []byte) error {
 		wmu.Lock()
 		defer wmu.Unlock()
+		if ended {
+			return net.ErrClosed
+		}
 		if _, err := w.Write(b); err != nil {
 			return err
 		}
 		flusher.Flush()
 		return nil
 	}
-	if write(addressAssignCapsule(p.opts.Prefix)) != nil || write(routeAdvertisementCapsule(p.opts.Routes)) != nil {
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	s := p.register("h2", cancel, write)
+	defer p.unregister(s)
+
+	if write(addressAssignCapsule(p.opts.Prefix)) != nil {
+		return
+	}
+	if p.delayed(ctx, func() error { return write(routeAdvertisementCapsule(p.opts.Routes)) }) != nil {
 		return
 	}
 

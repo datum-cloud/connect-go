@@ -22,6 +22,13 @@ import (
 )
 
 var (
+	policy = netconfig.RoutePolicy{
+		AllowedAddressPrefixes: []netip.Prefix{netip.MustParsePrefix("fd00:0:1::/48")},
+		AllowedPrefixes: []netip.Prefix{
+			netip.MustParsePrefix("fd00:0:1::/48"),
+			netip.MustParsePrefix("fd20::/32"),
+		},
+	}
 	first = connect.Network{
 		Prefix:  netip.MustParsePrefix("fd00:0:1::1:0:0/96"),
 		Address: netip.MustParseAddr("fd00:0:1::1:0:1"),
@@ -60,7 +67,10 @@ func TestApplyRefuses(t *testing.T) {
 			t.Errorf("%s: Apply succeeded", name)
 		}
 	}
-	if err := netconfig.Apply("connect-nonexistent", first); err == nil {
+	if err := netconfig.Apply("lo", first); err == nil {
+		t.Error("Apply succeeded with routes and no route policy")
+	}
+	if err := netconfig.ApplyWithPolicy("no-such-tun", first, policy); err == nil {
 		t.Error("Apply to a missing interface succeeded")
 	}
 }
@@ -85,7 +95,7 @@ func TestApplyLinux(t *testing.T) {
 		t.Fatalf("Name: %v", err)
 	}
 
-	if err := netconfig.Apply(name, first); err != nil {
+	if err := netconfig.ApplyWithPolicy(name, first, policy); err != nil {
 		t.Fatalf("Apply first: %v", err)
 	}
 	checkApplied(t, name, first)
@@ -106,28 +116,64 @@ func TestApplyLinux(t *testing.T) {
 		t.Fatalf("add static route: %v", err)
 	}
 
-	// Twice, as Apply must be idempotent.
-	for i := range 2 {
-		if err := netconfig.Apply(name, second); err != nil {
-			t.Fatalf("Apply second (%d): %v", i+1, err)
-		}
-		checkApplied(t, name, second)
+	// An explicit allowlist does not authorize replacing an existing route.
+	conflict := second
+	conflict.Routes = append(slices.Clone(second.Routes), netip.MustParsePrefix(static.Dst.String()))
+	if err := netconfig.ApplyWithPolicy(name, conflict, policy); err == nil {
+		t.Fatal("Apply succeeded with an existing static route")
+	}
+	checkApplied(t, name, first)
+
+	// Approving VPC routes does not approve a provider-chosen local address.
+	outsidePolicy := second
+	outsidePolicy.Address = netip.MustParseAddr("2001:db8:2::1")
+	if err := netconfig.ApplyWithPolicy(name, outsidePolicy, policy); err == nil {
+		t.Fatal("Apply succeeded with an unapproved client address")
+	}
+	checkApplied(t, name, first)
+
+	checkForeignConfig := func() {
+		t.Helper()
 		addrs, err := netlink.AddrList(link, netlink.FAMILY_V6)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !slices.ContainsFunc(addrs, func(a netlink.Addr) bool { return a.IPNet.String() == ll.IPNet.String() }) {
-			t.Errorf("Apply removed the link-local address %s: %v", ll.IPNet, addrs)
+			t.Errorf("missing link-local address %s: %v", ll.IPNet, addrs)
 		}
 		routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6, static, netlink.RT_FILTER_OIF|netlink.RT_FILTER_DST)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(routes) != 1 {
-			t.Errorf("Apply removed the static route to %s: %v", static.Dst, routes)
+			t.Errorf("missing static route to %s: %v", static.Dst, routes)
 		}
 	}
+
+	// Twice, as Apply must be idempotent.
+	for i := range 2 {
+		if err := netconfig.ApplyWithPolicy(name, second, policy); err != nil {
+			t.Fatalf("Apply second (%d): %v", i+1, err)
+		}
+		checkApplied(t, name, second)
+		checkForeignConfig()
+	}
 	ping(t, dev, second)
+
+	for range 2 {
+		if err := netconfig.Clear(name, second); err != nil {
+			t.Fatalf("Clear: %v", err)
+		}
+	}
+	checkApplied(t, name, connect.Network{MTU: second.MTU})
+	checkForeignConfig()
+
+	trusted := first
+	trusted.Routes = nil
+	if err := netconfig.Apply(name, trusted); err != nil {
+		t.Fatalf("Apply a locally trusted address: %v", err)
+	}
+	checkApplied(t, name, trusted)
 
 	closed = true
 	if err := dev.Close(); err != nil {
@@ -178,18 +224,25 @@ func checkApplied(t *testing.T, name string, nw connect.Network) {
 			}
 		}
 	}
-	if want := []string{netip.PrefixFrom(nw.Address, 128).String()}; !slices.Equal(global, want) {
-		t.Errorf("global addresses = %v, want %v", global, want)
+	var wantAddrs []string
+	if nw.Address.IsValid() {
+		wantAddrs = append(wantAddrs, netip.PrefixFrom(nw.Address, 128).String())
+	}
+	if !slices.Equal(global, wantAddrs) {
+		t.Errorf("global addresses = %v, want %v", global, wantAddrs)
 	}
 
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6,
-		&netlink.Route{LinkIndex: link.Attrs().Index, Protocol: unix.RTPROT_BOOT},
-		netlink.RT_FILTER_OIF|netlink.RT_FILTER_PROTOCOL)
+		&netlink.Route{LinkIndex: link.Attrs().Index}, netlink.RT_FILTER_OIF)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got []string
 	for _, r := range routes {
+		// Kernel and independently configured static routes have no preferred source.
+		if r.Src == nil {
+			continue
+		}
 		got = append(got, r.Dst.String())
 		if src, _ := netip.AddrFromSlice(r.Src); src != nw.Address {
 			t.Errorf("route %s has source %s, want %s", r.Dst, r.Src, nw.Address)
