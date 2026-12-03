@@ -221,6 +221,12 @@ func (s *h2Session) awaitNetwork(ctx context.Context) error {
 		return ctx.Err()
 	case <-time.After(routeGrace):
 	}
+	return s.finishNetwork(ctx)
+}
+
+// finishNetwork fixes the network the session reports once the routes arrived
+// or the grace period ended.
+func (s *h2Session) finishNetwork(ctx context.Context) error {
 	s.nmu.Lock()
 	defer s.nmu.Unlock()
 	select {
@@ -230,7 +236,10 @@ func (s *h2Session) awaitNetwork(ctx context.Context) error {
 		return ctx.Err()
 	default:
 	}
-	s.routesSet = true // If the grace period expired, the initial route set is empty.
+	// If the grace period expired, the device starts with no routes and
+	// routesSet stays false: the first advertisement that arrives later is
+	// still the initial one, and acceptRoutes records it for outbound
+	// filtering instead of ending the session.
 	s.network.Routes = s.routes
 	return nil
 }
@@ -268,6 +277,14 @@ func (s *h2Session) ReadPacket(b []byte) (int, error) {
 // answers an IPv6 packet too large for the provider with an ICMPv6 Packet
 // Too Big reporting InnerMTU. b itself is never modified.
 func (s *h2Session) WritePacket(b []byte) ([]byte, error) {
+	// As over HTTP/3, only send packets from the assigned prefix to a
+	// destination in the advertised routes.
+	s.nmu.Lock()
+	ranges := s.ranges
+	s.nmu.Unlock()
+	if !sourcedFrom(b, s.network.Prefix) || !allowedOutboundIPv6(b, ranges) {
+		return nil, nil
+	}
 	v6 := len(b) >= ipv6HeaderLen && b[0]>>4 == 6
 	if v6 && b[7] <= 1 {
 		return nil, nil // the hop limit would reach zero

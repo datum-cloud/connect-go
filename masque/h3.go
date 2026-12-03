@@ -31,7 +31,10 @@ type h3Session struct {
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
 	network connect.Network
-	ranges  []ipRange
+
+	rmu        sync.RWMutex
+	ranges     []ipRange
+	routesSeen bool // whether the provider has advertised routes yet
 
 	closeOnce sync.Once
 	closeErr  error
@@ -134,9 +137,27 @@ func (s *h3Session) awaitNetwork(policy *AssignmentPolicy) error {
 	if cause := context.Cause(s.ctx); cause != nil {
 		return cause
 	}
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+	late := errors.Is(err, context.DeadlineExceeded)
+	if err != nil && !late {
 		return fmt.Errorf("masque: routes: %w", err)
 	}
+	if !late {
+		// The initial advertisement arrived within the grace period.
+		if err := s.acceptRoutes(got); err != nil {
+			return err
+		}
+		s.network.Routes, _ = rangesToPrefixes(s.ranges)
+	}
+	// After the grace period the device starts with no routes. The first
+	// advertisement that arrives later is still the initial one: watchRoutes
+	// installs it for outbound filtering rather than ending the session.
+	go s.watchRoutes()
+	return context.Cause(s.ctx)
+}
+
+// acceptRoutes records the first advertisement and compares each later one
+// with it. A changed advertisement requires a new session.
+func (s *h3Session) acceptRoutes(got []connectip.IPRoute) error {
 	if len(got) > maxRoutePrefixes {
 		return errRouteBudget
 	}
@@ -144,14 +165,20 @@ func (s *h3Session) awaitNetwork(policy *AssignmentPolicy) error {
 	for _, r := range got {
 		ranges = append(ranges, ipRange{start: r.StartIP, end: r.EndIP, proto: r.IPProtocol})
 	}
-	routes, err := rangesToPrefixes(ranges)
-	if err != nil {
+	if _, err := rangesToPrefixes(ranges); err != nil {
 		return err
 	}
-	s.network.Routes = routes
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
+	if s.routesSeen {
+		if !slices.Equal(s.ranges, ranges) {
+			return errNetworkChanged
+		}
+		return nil
+	}
+	s.routesSeen = true
 	s.ranges = ranges
-	go s.watchRoutes(got)
-	return context.Cause(s.ctx)
+	return nil
 }
 
 func (s *h3Session) watchAssignments(initial []connectip.AssignedAddress) {
@@ -168,15 +195,15 @@ func (s *h3Session) watchAssignments(initial []connectip.AssignedAddress) {
 	}
 }
 
-func (s *h3Session) watchRoutes(initial []connectip.IPRoute) {
+func (s *h3Session) watchRoutes() {
 	for {
 		routes, err := s.conn.Routes(s.ctx)
 		if err != nil {
 			_ = s.close(err)
 			return
 		}
-		if !slices.Equal(initial, routes) {
-			_ = s.close(errNetworkChanged)
+		if err := s.acceptRoutes(routes); err != nil {
+			_ = s.close(err)
 			return
 		}
 	}
@@ -216,7 +243,10 @@ func (s *h3Session) WritePacket(b []byte) ([]byte, error) {
 	}
 	// The dependency enforces the latest route authorization. Also honor the
 	// original route policy until the network change ends this session.
-	if !sourcedFrom(b, s.network.Prefix) || !allowedOutboundIPv6(b, s.ranges) {
+	s.rmu.RLock()
+	ranges := s.ranges
+	s.rmu.RUnlock()
+	if !sourcedFrom(b, s.network.Prefix) || !allowedOutboundIPv6(b, ranges) {
 		return nil, nil
 	}
 	return s.conn.WritePacket(b)
