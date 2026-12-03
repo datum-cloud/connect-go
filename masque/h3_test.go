@@ -25,6 +25,7 @@ import (
 	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/quicvarint"
 	"github.com/yosida95/uritemplate/v3"
 
 	"go.datum.net/connect-go/masque"
@@ -36,26 +37,28 @@ import (
 // gets a value for every request the handler sees.
 func silentH3(t *testing.T) (masque.Config, <-chan struct{}) {
 	t.Helper()
-	release := make(chan struct{})
 	reached := make(chan struct{}, 4)
-	cfg := startH3(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	cfg := h3Fixture(t, func(_ http.ResponseWriter, _ *http.Request, release <-chan struct{}) {
 		reached <- struct{}{}
 		<-release
-	}))
-	t.Cleanup(func() { close(release) })
-	cfg.DialTimeout = 500 * time.Millisecond
+	})
 	return cfg, reached
 }
 
-func startH3(t *testing.T, handler http.Handler) masque.Config {
+// h3Fixture starts an HTTP/3 server whose handler is h, and returns a Config
+// that reaches it. release closes when the test ends.
+func h3Fixture(t *testing.T, h func(w http.ResponseWriter, r *http.Request, release <-chan struct{})) masque.Config {
 	t.Helper()
 	cert, roots := testCert(t)
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
+	release := make(chan struct{})
 	srv := &http3.Server{
-		Handler:         handler,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h(w, r, release)
+		}),
 		EnableDatagrams: true,
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -66,13 +69,91 @@ func startH3(t *testing.T, handler http.Handler) masque.Config {
 	}
 	go func() { _ = srv.Serve(udp) }()
 	t.Cleanup(func() {
+		close(release)
 		_ = srv.Close()
 		_ = udp.Close()
 	})
 	return masque.Config{
-		Authority: udp.LocalAddr().String(),
-		RootCAs:   roots,
-		VPC:       "ns/vpc",
+		Authority:   udp.LocalAddr().String(),
+		RootCAs:     roots,
+		VPC:         "ns/vpc",
+		DialTimeout: 500 * time.Millisecond,
+	}
+}
+
+// startH3 starts an HTTP/3 server that serves handler, and returns a Config
+// that reaches it with the default dial timeout.
+func startH3(t *testing.T, handler http.Handler) masque.Config {
+	t.Helper()
+	cfg := h3Fixture(t, func(w http.ResponseWriter, r *http.Request, _ <-chan struct{}) {
+		handler.ServeHTTP(w, r)
+	})
+	cfg.DialTimeout = 0
+	return cfg
+}
+
+// rawCapsule encodes a capsule: Type (i), Length (i), Value.
+func rawCapsule(typ uint64, value []byte) []byte {
+	b := quicvarint.Append(nil, typ)
+	b = quicvarint.Append(b, uint64(len(value)))
+	return append(b, value...)
+}
+
+// versioned appends an IP Version byte and a's bytes to b.
+func versioned(b []byte, a netip.Addr) []byte {
+	return append(append(b, 6), a.AsSlice()...)
+}
+
+func TestH3MalformedControlCapsuleEndsSession(t *testing.T) {
+	inject := make(chan struct{})
+	cfg := h3Fixture(t, func(w http.ResponseWriter, _ *http.Request, release <-chan struct{}) {
+		send := func(b []byte) {
+			_, _ = w.Write(b)
+			w.(http.Flusher).Flush()
+		}
+		w.Header().Set("Capsule-Protocol", "?1")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+
+		assign := versioned(quicvarint.Append(nil, 0), netip.MustParseAddr("fd00:0:1::"))
+		assign = append(assign, 96)
+		route := versioned(nil, netip.MustParseAddr("fd20:0:ff::"))
+		route = append(route, netip.MustParseAddr("fd20:0:ff:ffff:ffff:ffff:ffff:ffff").AsSlice()...)
+		route = append(route, 0) // any IP protocol
+		send(append(rawCapsule(0x01, assign), rawCapsule(0x03, route)...))
+
+		select {
+		case <-inject:
+		case <-release:
+			return
+		}
+		send(rawCapsule(0x01, []byte{0, 6, 0xfd})) // ADDRESS_ASSIGN with a short IPv6 address
+		<-release
+	})
+	cfg.DialTimeout = 2 * time.Second
+
+	sess, err := masque.Dial(t.Context(), cfg, masque.TransportH3, "token")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer sess.Close()
+	if got := sess.Network().Prefix; got != netip.MustParsePrefix("fd00:0:1::/96") {
+		t.Fatalf("prefix = %s before the malformed capsule", got)
+	}
+
+	read := make(chan error, 1)
+	go func() {
+		_, err := sess.ReadPacket(make([]byte, 2000))
+		read <- err
+	}()
+	close(inject)
+	select {
+	case err := <-read:
+		if err == nil {
+			t.Error("ReadPacket returned a packet, want the session's end")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the session is still open after a malformed ADDRESS_ASSIGN")
 	}
 }
 

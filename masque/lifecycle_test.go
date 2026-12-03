@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"go.datum.net/connect-go"
+	"go.datum.net/connect-go/packetio"
 )
 
 // waitFor polls cond until it holds, failing the test after 5 s.
@@ -204,6 +205,41 @@ func TestCloseStopsPumpOnceDeviceCloses(t *testing.T) {
 	case <-p.exited:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the pump goroutine is still running after Close and the device closed")
+	}
+}
+
+func TestCloseReleasesContextReaderWithoutClosingDevice(t *testing.T) {
+	sess := newFakeSession(TransportH3)
+	d := newTestDriver(t, Config{}, &script{steps: []func(Transport) (Session, error){returns(sess, nil)}})
+	dev, rec := packetio.New(), newRecorder()
+	defer dev.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := runDriver(ctx, d, dev, rec)
+	rec.waitUp(t)
+	p := d.currentPump()
+	cancel()
+	result(t, done)
+	d.Close()
+	// The pump is in a device read that nothing but Close ends.
+	select {
+	case <-p.exited:
+	case <-time.After(time.Second):
+		t.Fatal("the pump is still reading the device after Close")
+	}
+	if p.failed() {
+		t.Errorf("stopping the pump marked the device failed: %v", p.err)
+	}
+
+	// The device is open, and the next packet waits for the next reader.
+	if err := dev.SendPacket(t.Context(), packet("fd00:0:1::1", 3)); err != nil {
+		t.Fatalf("SendPacket after Close = %v", err)
+	}
+	bufs, sizes := [][]byte{make([]byte, deviceOffset+maxPacket)}, []int{0}
+	rctx, rcancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer rcancel()
+	if n, err := dev.ReadContext(rctx, bufs, sizes, deviceOffset); err != nil || n != 1 || bufs[0][deviceOffset+40] != 3 {
+		t.Errorf("next read = %d, %v; want the packet sent after Close", n, err)
 	}
 }
 

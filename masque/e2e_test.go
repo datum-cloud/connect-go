@@ -360,6 +360,33 @@ func TestReconnectsAfterProviderEndsSession(t *testing.T) {
 	h.ping(t, up.Network.Address, 1)
 }
 
+// TestMalformedCapsuleReconnects covers MASQUE-18: a malformed capsule ends
+// the session, and the client reports down and reconnects.
+func TestMalformedCapsuleReconnects(t *testing.T) {
+	p := masquetest.New(t, masquetest.Options{DisableHTTP3: true})
+	cfg := p.Config()
+	cfg.H3Retry = -1 // stay on HTTP/2 for this test
+	h := start(t, cfg, credential.Static(p.Token()))
+
+	_, next := h.wait(t, 0, isState(connect.StateFallback))
+	// A DATAGRAM capsule (type 0) with an empty value: no context ID.
+	if err := p.SendCapsule([]byte{0x00, 0x00}); err != nil {
+		t.Fatalf("SendCapsule: %v", err)
+	}
+	down, next := h.wait(t, next, isState(connect.StateDown))
+	if down.Err == nil || !strings.Contains(down.Err.Error(), "malformed capsule") {
+		t.Errorf("Down error = %v, want a malformed capsule", down.Err)
+	}
+	fb, _ := h.wait(t, next, isState(connect.StateFallback))
+	if got := p.Admitted(); !slices.Equal(got, []string{"h2", "h2"}) {
+		t.Errorf("provider admitted %v, want [h2 h2]", got)
+	}
+	if got := h.client.Stats().Reconnects; got != 1 {
+		t.Errorf("Reconnects = %d, want 1", got)
+	}
+	h.ping(t, fb.Network.Address, 1)
+}
+
 func TestRotatedCredentialIsRefetched(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
 	p.SetToken("rotated")

@@ -22,9 +22,13 @@ const (
 	capsuleRouteAdvertisement = 0x03
 )
 
-// maxCapsuleValue bounds a capsule value read into memory. An oversized
-// assignment or advertisement ends the session.
+// maxCapsuleValue bounds a capsule value read into memory. A larger capsule,
+// of any type, is malformed.
 const maxCapsuleValue = 65535 + 16
+
+// errMalformedCapsule ends an HTTP/2 session on a capsule that can't be
+// parsed or is larger than maxCapsuleValue.
+var errMalformedCapsule = errors.New("masque: malformed capsule")
 
 // capsuleReader reads capsules from a stream: Type (i), Length (i), Value.
 type capsuleReader struct {
@@ -35,8 +39,8 @@ func newCapsuleReader(r io.Reader) *capsuleReader {
 	return &capsuleReader{r: bufio.NewReaderSize(r, 64*1024)}
 }
 
-// next returns the next capsule's type and value. An oversized non-control
-// capsule is discarded and returned as nil.
+// next returns the next capsule's type and value. A capsule longer than
+// maxCapsuleValue fails with errMalformedCapsule before its value is read.
 func (c *capsuleReader) next() (uint64, []byte, error) {
 	typ, err := quicvarint.Read(c.r)
 	if err != nil {
@@ -47,13 +51,7 @@ func (c *capsuleReader) next() (uint64, []byte, error) {
 		return 0, nil, eofIsUnexpected(err)
 	}
 	if length > maxCapsuleValue {
-		if typ == capsuleAddressAssign || typ == capsuleRouteAdvertisement {
-			return 0, nil, fmt.Errorf("masque: control capsule %d exceeds %d bytes", typ, maxCapsuleValue)
-		}
-		if _, err := io.CopyN(io.Discard, c.r, int64(length)); err != nil {
-			return 0, nil, eofIsUnexpected(err)
-		}
-		return typ, nil, nil
+		return 0, nil, fmt.Errorf("%w: type %#x is %d bytes, over %d", errMalformedCapsule, typ, length, maxCapsuleValue)
 	}
 	v := make([]byte, length)
 	if _, err := io.ReadFull(c.r, v); err != nil {
@@ -83,7 +81,8 @@ func appendDatagramCapsule(b, packet []byte) []byte {
 func parseDatagram(v []byte) (uint64, []byte, error) {
 	id, n, err := quicvarint.Parse(v)
 	if err != nil {
-		return 0, nil, fmt.Errorf("datagram context ID: %w", err)
+		// An empty value gives io.EOF, which would read as a clean close.
+		return 0, nil, fmt.Errorf("%w: DATAGRAM context ID: %w", errMalformedCapsule, eofIsUnexpected(err))
 	}
 	return id, v[n:], nil
 }
