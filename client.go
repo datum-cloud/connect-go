@@ -6,6 +6,8 @@ package connect
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,19 +23,24 @@ import (
 // State is where a Client is in its session lifecycle.
 type State string
 
-// Client states. Revoked and Replaced are terminal; the others are part of
-// the reconnect loop.
+// Client states. Revoked, Replaced and Incompatible are terminal; the others
+// are part of the reconnect loop.
 const (
-	StateConnecting State = "connecting"
-	StateUp         State = "up"       // forwarding on the preferred path
-	StateFallback   State = "fallback" // forwarding on a fallback path
-	StateDown       State = "down"     // reconnecting after backoff
-	StateRevoked    State = "revoked"  // the credential stays refused
-	StateReplaced   State = "replaced" // another session took over
+	StateConnecting   State = "connecting"
+	StateUp           State = "up"           // forwarding on the preferred path
+	StateFallback     State = "fallback"     // forwarding on a fallback path
+	StateDown         State = "down"         // reconnecting after backoff
+	StateRevoked      State = "revoked"      // the credential stays refused
+	StateReplaced     State = "replaced"     // another client took over the connector
+	StateIncompatible State = "incompatible" // the provider doesn't support the contract version
 )
 
 // Event reports a state change. Network and Path are set when State is Up
-// or Fallback; Err is set when State is Down, Revoked or Replaced.
+// or Fallback; Err is set when State is Down, Revoked, Replaced or
+// Incompatible.
+//
+// A client in Up or Fallback sends another event in the same state, with the
+// updated Network, when the provider changes the network during a session.
 type Event struct {
 	State   State
 	Network Network
@@ -47,8 +54,11 @@ type Stats struct {
 	BytesOut, BytesIn     uint64
 	// Reconnects counts tunnels that came up and later went down.
 	Reconnects uint64
-	// Dropped counts device packets the Client did not send, such as those
-	// from outside the assigned prefix.
+	// Dropped counts packets the Client did not forward: device packets
+	// from outside the assigned prefix or to destinations outside the
+	// routes, received packets to addresses outside the prefix, and packets
+	// the transport's own rules drop, such as a MASQUE packet whose hop
+	// limit would reach zero.
 	Dropped uint64
 	// Path is the path of the current or last tunnel.
 	Path Path
@@ -93,6 +103,9 @@ type Client struct {
 	driver      core.Driver
 	log         *slog.Logger
 	stableAfter time.Duration
+	// clientID is the galactic-client-id every session of this client
+	// carries: 16 random bytes in unpadded base64url.
+	clientID string
 
 	// emu serializes sends on events with the state they report, so the
 	// newest event is always the last one buffered and state matches it.
@@ -144,10 +157,21 @@ func newClient(cfg Config, d core.Driver) *Client {
 		driver:      d,
 		log:         cfg.Logger,
 		stableAfter: stableAfter,
+		clientID:    newClientID(),
 		events:      make(chan Event, eventBuffer),
 		state:       StateDown,
 		changed:     make(chan struct{}, 1),
 	}
+}
+
+// newClientID returns a random identifier for a client: 16 random bytes in
+// unpadded base64url, 22 characters.
+func newClientID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // crypto/rand doesn't fail
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
 }
 
 // Events delivers state changes in order. It is never closed; stop reading
@@ -242,7 +266,7 @@ func (c *Client) emit(ev Event) {
 func (c *Client) setIdle() {
 	c.emu.Lock()
 	defer c.emu.Unlock()
-	if c.state != StateRevoked && c.state != StateReplaced {
+	if c.state != StateRevoked && c.state != StateReplaced && c.state != StateIncompatible {
 		c.setStateLocked(StateDown, Network{})
 	}
 }
@@ -270,15 +294,23 @@ func (c *Client) credential(ctx context.Context) (Credential, error) {
 }
 
 // Run keeps the tunnel up, forwarding packets between it and dev, until ctx
-// ends, returning nil, or until the credential is revoked or the session
-// replaced, returning an error that wraps [ErrRevoked] or [ErrReplaced]. It
-// reconnects with backoff after every other failure.
+// ends, returning nil, or until the credential is revoked, another client
+// takes over the connector, or the provider refuses the contract version,
+// returning an error that wraps [ErrRevoked], [ErrReplaced] or
+// [ErrIncompatibleContract]. It reconnects with backoff after every other
+// failure.
 //
 // When the provider refuses the credential ([ErrCredentialRefused]), Run
 // asks the credential source again and connects once more at once. It stops with
 // ErrRevoked if the source returns the same credential, or if the fresh
 // one is refused too. That covers expiry and rotation without retrying a
 // revoked credential forever.
+//
+// When the provider ends a session because its credential expired or was
+// retired, Run reports Down with an error wrapping [ErrCredentialRefused]
+// and asks the source again. If the tunnel had come up and the source
+// returns a different credential, Run reconnects at once; otherwise it
+// reconnects after the backoff.
 //
 // [Client.NetworkChanged] ends the current attempt and reconnects at once
 // without ending Run.
@@ -295,13 +327,15 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 	defer c.setIdle()
 	c.clearNetworkChanged() // calls made before Run have nothing to end
 	wait := c.cfg.Backoff.Initial
-	var pending Credential // a refetched credential to try next
+	var pending Credential  // a refetched credential to try next
+	var pendingRefused bool // pending was fetched after a refusal ended an attempt
 	for {
 		c.emit(Event{State: StateConnecting})
 
 		cred := pending
 		pending = nil
-		refetched := cred != nil
+		refetched := cred != nil && pendingRefused
+		pendingRefused = false
 		if cred == nil {
 			var err error
 			if cred, err = c.credential(ctx); err != nil {
@@ -329,11 +363,15 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 		case errors.Is(err, ErrReplaced):
 			c.emit(Event{State: StateReplaced, Err: err})
 			return err
+		case errors.Is(err, ErrIncompatibleContract):
+			c.emit(Event{State: StateIncompatible, Err: err})
+			return err
 		case changed:
 			if wasUp {
 				c.reconnects.Add(1)
 			}
 			wait = c.cfg.Backoff.Initial
+			c.networkChangeHandled()
 			c.log.Info("network changed; reconnecting")
 			c.emit(Event{State: StateDown, Err: fmt.Errorf("connect: reconnecting: %w", ErrNetworkChanged)})
 			continue
@@ -359,7 +397,38 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 				return err
 			}
 			c.log.Info("credential refused; retrying with a fresh one")
+			pending, pendingRefused = next, true
+			continue
+		case endedWith(err, core.EndCredential):
+			// The provider retired the credential of a session. Report it,
+			// then fetch the credential again, as for a refusal.
+			if wasUp {
+				c.reconnects.Add(1)
+				if time.Since(upAt) > c.stableAfter {
+					wait = c.cfg.Backoff.Initial
+				}
+			}
+			err = fmt.Errorf("%w: %w", ErrCredentialRefused, err)
+			c.emit(Event{State: StateDown, Err: err})
+			next, ferr := c.credential(ctx)
+			if ferr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if !c.down(ctx, ferr, &wait) {
+					return nil
+				}
+				continue
+			}
 			pending = next
+			if wasUp && !core.Equal(next, cred) {
+				c.log.Info("credential retired; reconnecting with the new one at once")
+				continue
+			}
+			c.log.Warn("credential retired", "retry_in", wait)
+			if !c.sleep(ctx, &wait) {
+				return nil
+			}
 			continue
 		}
 
@@ -400,7 +469,7 @@ func (c *Client) runDriver(ctx context.Context, dev Device, cred Credential, rep
 		}
 	}()
 
-	err = c.driver.Run(actx, dev, cred, rep)
+	err = c.driver.Run(actx, dev, cred, c.clientID, rep)
 	rep.end()
 	cancel()
 	<-watched
@@ -421,6 +490,11 @@ func (c *Client) clearNetworkChanged() {
 func (c *Client) down(ctx context.Context, err error, wait *time.Duration) bool {
 	c.log.Warn("tunnel down", "err", err, "retry_in", *wait)
 	c.emit(Event{State: StateDown, Err: err})
+	return c.sleep(ctx, wait)
+}
+
+// sleep waits out the backoff and doubles it, as down does after it reports.
+func (c *Client) sleep(ctx context.Context, wait *time.Duration) bool {
 	t := time.NewTimer(*wait)
 	defer t.Stop()
 	select {
@@ -429,11 +503,27 @@ func (c *Client) down(ctx context.Context, err error, wait *time.Duration) bool 
 	case <-c.changed:
 		c.log.Info("network changed; retrying now")
 		*wait = c.cfg.Backoff.Initial
+		c.networkChangeHandled()
 		return true
 	case <-t.C:
 	}
 	*wait = min(*wait*2, c.cfg.Backoff.Max)
 	return true
+}
+
+// networkChangeHandled tells a driver that keeps state across runs, such as
+// a path to skip, that the host's network changed.
+func (c *Client) networkChangeHandled() {
+	if n, ok := c.driver.(core.NetworkChanger); ok {
+		n.NetworkChanged()
+	}
+}
+
+// endedWith reports whether err is a session the provider ended with the
+// given SESSION_END reason.
+func endedWith(err error, reason uint64) bool {
+	se, ok := errors.AsType[*core.SessionEndedError](err)
+	return ok && se.Reason == reason
 }
 
 // reporter is the core.Reporter for one run of the tunnel. Its methods are safe for

@@ -34,14 +34,17 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	connectip "github.com/quic-go/connect-ip-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/quicvarint"
 	"github.com/yosida95/uritemplate/v3"
 	"golang.org/x/net/http2"
 
@@ -57,7 +60,32 @@ var (
 	DefaultVPC    = "masquetest-ns/masquetest-vpc"
 	DefaultPrefix = netip.MustParsePrefix("fd00:0:1::/96")
 	DefaultRoutes = []netip.Prefix{netip.MustParsePrefix("fd20:0:ff::/48")}
+	// DefaultContractVersions is the contract version the provider
+	// supports unless Options says otherwise.
+	DefaultContractVersions = []string{"0.2"}
 )
+
+// Reasons the provider gives with SESSION_END, as the contract defines them.
+const (
+	ReasonNone         uint64 = 0 // no reason given
+	ReasonReplaced     uint64 = 1 // another client took over the connector
+	ReasonCredential   uint64 = 2 // the credential expired or was retired
+	ReasonNewerSession uint64 = 3 // a newer session of the same client took over
+)
+
+// sessionEndVersion is the first contract version whose sessions get a
+// SESSION_END capsule when the provider ends them on purpose.
+const sessionEndVersion = "0.2"
+
+// Request is one request the provider received.
+type Request struct {
+	// HTTP is "h3" or "h2".
+	HTTP string
+	// Status is what the provider answered: 200 for an admitted session.
+	Status int
+	// Header holds the request's headers, with canonical names.
+	Header http.Header
+}
 
 // Options configures a Provider. Zero values take the defaults above.
 type Options struct {
@@ -75,6 +103,15 @@ type Options struct {
 	// DisableHTTP3 leaves the UDP port unanswered, as if UDP were blocked,
 	// so only HTTP/2 works.
 	DisableHTTP3 bool
+	// ContractVersions are the contract versions the provider supports.
+	// Nil means DefaultContractVersions. A request whose
+	// galactic-contract-version header is missing, or names another
+	// version, is refused with a 400 and a galactic-contract-versions
+	// header listing these.
+	ContractVersions []string
+	// NoAssignment makes the provider admit a session and send no address
+	// assignment, so the client's wait for one runs out.
+	NoAssignment bool
 	// Handler answers each packet a client sends, returning the packets
 	// to send back. Nil means EchoResponder.
 	Handler func(pkt []byte) [][]byte
@@ -94,9 +131,12 @@ type Provider struct {
 
 	mu       sync.Mutex
 	token    string
+	prefix   netip.Prefix   // what the provider assigns to a session
+	routes   []netip.Prefix // what it advertises
 	h3Status int
 	current  *session
 	admitted []string
+	requests []Request
 	h2Conns  map[net.Conn]struct{}
 }
 
@@ -120,8 +160,16 @@ func (p *Provider) delayed(ctx context.Context, advertise func() error) error {
 
 // session is one admitted CONNECT-IP request.
 type session struct {
-	end  func()
-	send func([]byte) error // writes raw capsule bytes; nil over HTTP/3
+	version  string // the contract version its request carried
+	clientID string // the client ID its request carried
+
+	// end closes the session cleanly. A non-nil value is sent first, in a
+	// SESSION_END capsule.
+	end func(value []byte)
+	// reset aborts the session's stream without a clean close.
+	reset func()
+	// send writes raw capsule bytes to the session.
+	send func([]byte) error
 }
 
 // New starts a provider on a localhost port and stops it when tb's test
@@ -143,6 +191,9 @@ func New(tb testing.TB, opts Options) *Provider {
 	if opts.Handler == nil {
 		opts.Handler = EchoResponder
 	}
+	if opts.ContractVersions == nil {
+		opts.ContractVersions = DefaultContractVersions
+	}
 
 	cert, roots, err := selfSigned()
 	if err != nil {
@@ -159,6 +210,8 @@ func New(tb testing.TB, opts Options) *Provider {
 		tcp:       tcp,
 		udp:       udp,
 		token:     opts.Token,
+		prefix:    opts.Prefix,
+		routes:    opts.Routes,
 		h2Conns:   map[net.Conn]struct{}{},
 	}
 	p.template = uritemplate.MustNew("https://" + p.authority + templatePath)
@@ -229,22 +282,62 @@ func (p *Provider) Admitted() []string {
 	return append([]string(nil), p.admitted...)
 }
 
-// EndSession ends the open session, if any, as the provider does when a
-// grant expires or a lease is lost.
-func (p *Provider) EndSession() {
+// Requests lists every request the provider received, admitted or refused,
+// oldest first.
+func (p *Provider) Requests() []Request {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]Request, len(p.requests))
+	for i, r := range p.requests {
+		out[i] = Request{HTTP: r.HTTP, Status: r.Status, Header: r.Header.Clone()}
+	}
+	return out
+}
+
+// takeSession returns the open session and forgets it, or nil.
+func (p *Provider) takeSession() *session {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	s := p.current
 	p.current = nil
-	p.mu.Unlock()
-	if s != nil {
-		s.end()
+	return s
+}
+
+// EndSession ends the open session, if any, with a clean close and no
+// SESSION_END capsule, as a provider does that gives no reason.
+func (p *Provider) EndSession() {
+	if s := p.takeSession(); s != nil {
+		s.end(nil)
+	}
+}
+
+// EndSessionWithReason ends the open session, if any, as the provider does
+// on purpose: a SESSION_END capsule with reason, then a clean close of the
+// request stream.
+func (p *Provider) EndSessionWithReason(reason uint64) {
+	p.EndSessionWithValue(quicvarint.Append(nil, reason))
+}
+
+// EndSessionWithValue is [Provider.EndSessionWithReason] with a raw
+// SESSION_END value, which may carry bytes after the reason, or none.
+func (p *Provider) EndSessionWithValue(value []byte) {
+	if s := p.takeSession(); s != nil {
+		s.end(append([]byte{}, value...))
+	}
+}
+
+// ResetSession aborts the open session's stream, if any, without a
+// SESSION_END capsule and without a clean close.
+func (p *Provider) ResetSession() {
+	if s := p.takeSession(); s != nil {
+		s.reset()
 	}
 }
 
 // SendCapsule writes raw, which may be any bytes, unmodified to the open
-// HTTP/2 session's stream. It is a test fixture hook for sending capsules
-// the provider never would, such as malformed or oversized ones.
-// It fails when no session is open or the session uses HTTP/3.
+// session's stream. It is a test fixture hook for sending capsules the
+// provider never would, such as malformed or oversized ones. It fails when
+// no session is open.
 func (p *Provider) SendCapsule(raw []byte) error {
 	p.mu.Lock()
 	s := p.current
@@ -252,15 +345,59 @@ func (p *Provider) SendCapsule(raw []byte) error {
 	if s == nil {
 		return errors.New("masquetest: no open session")
 	}
-	if s.send == nil {
-		return errors.New("masquetest: SendCapsule needs an HTTP/2 session")
-	}
 	return s.send(raw)
+}
+
+// SetNetwork changes the prefix and routes the provider assigns and
+// advertises to the sessions it admits from now on, and tells the open
+// session nothing.
+func (p *Provider) SetNetwork(prefix netip.Prefix, routes []netip.Prefix) {
+	p.mu.Lock()
+	p.prefix, p.routes = prefix, routes
+	p.mu.Unlock()
+}
+
+// Assign changes the prefix the provider assigns, and sends the new
+// assignment to the open session, if any.
+func (p *Provider) Assign(prefix netip.Prefix) error {
+	p.mu.Lock()
+	p.prefix = prefix
+	s := p.current
+	p.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return s.send(addressAssignCapsule(prefix))
+}
+
+// AssignIPv4 sends the open session an assignment of an IPv4 prefix only, so
+// it assigns no IPv6 prefix. It fails when no session is open.
+func (p *Provider) AssignIPv4(prefix netip.Prefix) error {
+	p.mu.Lock()
+	s := p.current
+	p.mu.Unlock()
+	if s == nil {
+		return errors.New("masquetest: no open session")
+	}
+	return s.send(addressAssignCapsule(prefix))
+}
+
+// Advertise changes the routes the provider advertises, and sends the new
+// advertisement to the open session, if any.
+func (p *Provider) Advertise(routes []netip.Prefix) error {
+	p.mu.Lock()
+	p.routes = routes
+	s := p.current
+	p.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return s.send(routeAdvertisementCapsule(routes))
 }
 
 // Close stops the provider and ends every session.
 func (p *Provider) Close() {
-	p.EndSession()
+	p.ResetSession()
 	if p.h3 != nil {
 		_ = p.h3.Close()
 		_ = p.udp.Close()
@@ -274,32 +411,67 @@ func (p *Provider) Close() {
 }
 
 // admit applies the provider's request checks and returns the status to
-// refuse with, or zero.
-func (p *Provider) admit(r *http.Request) int {
+// refuse with, or zero, and the headers to refuse with.
+func (p *Provider) admit(r *http.Request) (int, http.Header) {
 	if r.Host != p.authority {
-		return http.StatusBadRequest
+		return http.StatusBadRequest, nil
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	token = strings.TrimSpace(token)
 	if !ok || token == "" {
-		return http.StatusUnauthorized
+		return http.StatusUnauthorized, nil
 	}
 	if token != p.Token() || r.Header.Get("Galactic-VPC") != p.opts.VPC {
-		return http.StatusForbidden
+		return http.StatusForbidden, nil
 	}
-	return 0
+	if !slices.Contains(p.opts.ContractVersions, r.Header.Get("Galactic-Contract-Version")) {
+		return http.StatusBadRequest, http.Header{
+			"Galactic-Contract-Versions": {strings.Join(p.opts.ContractVersions, ", ")},
+		}
+	}
+	return 0, nil
 }
 
-// register makes s the connector's session and ends the one it replaces.
-func (p *Provider) register(transport string, end func(), send func([]byte) error) *session {
-	s := &session{end: end, send: send}
+// record keeps the request and the status it got.
+func (p *Provider) record(transport string, r *http.Request, status int) {
+	p.mu.Lock()
+	p.requests = append(p.requests, Request{HTTP: transport, Status: status, Header: r.Header.Clone()})
+	p.mu.Unlock()
+}
+
+// refuse answers r with status and header, and records it.
+func (p *Provider) refuse(w http.ResponseWriter, transport string, r *http.Request, status int, header http.Header) {
+	p.record(transport, r, status)
+	for k, v := range header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(status)
+}
+
+// register makes s the connector's session and ends the one it replaces, as
+// the provider does: a SESSION_END capsule with reason 3 when both requests
+// carry the same client ID, and reason 1 when they don't, to a session
+// whose request carried a contract version that has SESSION_END, and no
+// capsule to an older one.
+func (p *Provider) register(transport string, r *http.Request, s *session) *session {
+	s.version = r.Header.Get("Galactic-Contract-Version")
+	s.clientID = r.Header.Get("Galactic-Client-Id")
 	p.mu.Lock()
 	old := p.current
 	p.current = s
 	p.admitted = append(p.admitted, transport)
+	p.requests = append(p.requests, Request{HTTP: transport, Status: http.StatusOK, Header: r.Header.Clone()})
 	p.mu.Unlock()
 	if old != nil {
-		old.end()
+		var value []byte
+		if old.version >= sessionEndVersion {
+			reason := ReasonReplaced
+			if s.clientID != "" && s.clientID == old.clientID {
+				reason = ReasonNewerSession
+			}
+			value = quicvarint.Append([]byte{}, reason)
+		}
+		old.end(value)
 	}
 	return s
 }
@@ -312,59 +484,106 @@ func (p *Provider) unregister(s *session) {
 	p.mu.Unlock()
 }
 
-// serveH3 serves CONNECT-IP over HTTP/3.
+// network is what the provider assigns and advertises now.
+func (p *Provider) network() (netip.Prefix, []netip.Prefix) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.prefix, p.routes
+}
+
+// serveH3 serves CONNECT-IP over HTTP/3: capsules on the request stream and
+// packets in HTTP Datagrams. It speaks the stream itself, not through
+// connect-ip-go, so that it can send any capsule.
 func (p *Provider) serveH3(w http.ResponseWriter, r *http.Request) {
-	req, err := connectip.ParseProxyRequest(r, p.template)
-	if err != nil {
+	if _, err := connectip.ParseProxyRequest(r, p.template); err != nil {
 		code := http.StatusBadRequest
 		if pe, ok := errors.AsType[*connectip.ProxyRequestParseError](err); ok {
 			code = pe.HTTPStatus
 		}
-		w.WriteHeader(code)
+		p.refuse(w, "h3", r, code, nil)
 		return
 	}
-	if code := p.admit(r); code != 0 {
-		w.WriteHeader(code)
+	if code, header := p.admit(r); code != 0 {
+		p.refuse(w, "h3", r, code, header)
 		return
 	}
 	p.mu.Lock()
 	refuse := p.h3Status
 	p.mu.Unlock()
 	if refuse != 0 {
-		w.WriteHeader(refuse)
+		p.refuse(w, "h3", r, refuse, nil)
 		return
 	}
-	conn, err := (&connectip.Proxy{}).Proxy(w, req)
-	if err != nil {
-		return
-	}
-	s := p.register("h3", func() { _ = conn.Close() }, nil)
-	defer p.unregister(s)
-	defer conn.Close()
+	w.Header().Set("Capsule-Protocol", "?1")
+	w.WriteHeader(http.StatusOK)
+	str := w.(http3.HTTPStreamer).HTTPStream()
 
-	if err := conn.AssignAddresses([]netip.Prefix{p.opts.Prefix}); err != nil {
-		return
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	var wmu sync.Mutex
+	write := func(b []byte) error {
+		wmu.Lock()
+		defer wmu.Unlock()
+		_, err := str.Write(b)
+		return err
 	}
-	routes := make([]connectip.IPRoute, 0, len(p.opts.Routes))
-	for _, rt := range p.opts.Routes {
-		routes = append(routes, connectip.IPRoute{StartIP: rt.Masked().Addr(), EndIP: lastAddr(rt)})
-	}
-	advertise := func() error { return conn.AdvertiseRoute(routes) }
-	if p.delayed(r.Context(), advertise) != nil {
-		return
-	}
-	buf := make([]byte, 65535)
-	for {
-		n, err := conn.ReadPacket(buf)
-		if err != nil {
+	s := p.register("h3", r, &session{
+		send: write,
+		end: func(value []byte) {
+			if value != nil {
+				_ = write(capsule(capsuleSessionEnd, value))
+			}
+			wmu.Lock()
+			_ = str.Close() // a clean close of the stream's send side
+			wmu.Unlock()
+			// Let the client read what was sent before the handler returns.
+			time.AfterFunc(50*time.Millisecond, cancel)
+		},
+		reset: func() {
+			str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeInternalError))
+			str.CancelRead(quic.StreamErrorCode(http3.ErrCodeInternalError))
+			cancel()
+		},
+	})
+	defer p.unregister(s)
+
+	prefix, routes := p.network()
+	if !p.opts.NoAssignment {
+		if write(addressAssignCapsule(prefix)) != nil {
 			return
 		}
-		for _, reply := range p.opts.Handler(buf[:n]) {
-			if _, err := conn.WritePacket(reply); err != nil {
+		if p.delayed(ctx, func() error { return write(routeAdvertisementCapsule(routes)) }) != nil {
+			return
+		}
+	}
+
+	// Capsules from the client end the session when its stream closes.
+	go func() {
+		defer cancel()
+		capsules := newCapsuleReader(str)
+		for {
+			if _, _, err := capsules.next(); err != nil {
 				return
 			}
 		}
-	}
+	}()
+	go func() {
+		for {
+			data, err := str.ReceiveDatagram(ctx)
+			if err != nil {
+				return
+			}
+			pkt, ok := datagramPayload(data)
+			if !ok {
+				continue
+			}
+			for _, reply := range p.opts.Handler(pkt) {
+				// A reply too large for a datagram is dropped.
+				_ = str.SendDatagram(append([]byte{0}, reply...))
+			}
+		}
+	}()
+	<-ctx.Done()
 }
 
 // acceptH2 serves HTTP/2 on every TLS connection ln accepts.
@@ -401,15 +620,15 @@ func (p *Provider) acceptH2(ln net.Listener) {
 // in DATAGRAM capsules on the request stream.
 func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect || r.Header.Get(":protocol") != "connect-ip" {
-		w.WriteHeader(http.StatusBadRequest)
+		p.refuse(w, "h2", r, http.StatusBadRequest, nil)
 		return
 	}
 	if r.URL.Path != templatePath {
-		w.WriteHeader(http.StatusNotFound)
+		p.refuse(w, "h2", r, http.StatusNotFound, nil)
 		return
 	}
-	if code := p.admit(r); code != 0 {
-		w.WriteHeader(code)
+	if code, header := p.admit(r); code != 0 {
+		p.refuse(w, "h2", r, code, header)
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -447,14 +666,30 @@ func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	s := p.register("h2", cancel, write)
+	var aborted atomic.Bool
+	s := p.register("h2", r, &session{
+		send: write,
+		end: func(value []byte) {
+			if value != nil {
+				_ = write(capsule(capsuleSessionEnd, value))
+			}
+			cancel() // returning from the handler closes the stream cleanly
+		},
+		reset: func() {
+			aborted.Store(true)
+			cancel()
+		},
+	})
 	defer p.unregister(s)
 
-	if write(addressAssignCapsule(p.opts.Prefix)) != nil {
-		return
-	}
-	if p.delayed(ctx, func() error { return write(routeAdvertisementCapsule(p.opts.Routes)) }) != nil {
-		return
+	prefix, routes := p.network()
+	if !p.opts.NoAssignment {
+		if write(addressAssignCapsule(prefix)) != nil {
+			return
+		}
+		if p.delayed(ctx, func() error { return write(routeAdvertisementCapsule(routes)) }) != nil {
+			return
+		}
 	}
 
 	// The reader writes replies through w, so the handler waits for it
@@ -465,6 +700,9 @@ func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		_ = r.Body.Close()
 		<-readerDone
+		if aborted.Load() {
+			panic(http.ErrAbortHandler) // resets the stream
+		}
 	}()
 	go func() {
 		defer close(readerDone)

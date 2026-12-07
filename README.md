@@ -97,8 +97,9 @@ go func() {
 	}
 }()
 
-// Run returns nil when ctx ends, or an error wrapping connect.ErrRevoked
-// or connect.ErrReplaced when the tunnel can't continue.
+// Run returns nil when ctx ends, or an error wrapping connect.ErrRevoked,
+// connect.ErrReplaced or connect.ErrIncompatibleContract when the tunnel
+// can't continue.
 err = client.Run(ctx, dev)
 ```
 
@@ -110,7 +111,7 @@ When upgrading a persistent TUN interface, recreate it or remove routes installe
 
 What the client gives you:
 
-- **Events and snapshots.** `Events()` reports each state change: `connecting`, `up` (on the preferred path), `fallback` (on a fallback path, such as MASQUE over HTTP/2), `down` (reconnecting), and the terminal `revoked` and `replaced`. When a reader falls behind, the oldest buffered event is dropped, so the newest always arrives. `State()` and `Network()` return the current state and network at any time.
+- **Events and snapshots.** `Events()` reports each state change: `connecting`, `up` (on the preferred path), `fallback` (on a fallback path, such as MASQUE over HTTP/2), `down` (reconnecting), and the terminal `revoked`, `replaced` (another client took over the connector) and `incompatible` (the provider doesn't support this SDK's contract version, which the error carries). When the provider changes the network during a session, such as new routes, the client sends another `up` or `fallback` event with the new network, without a reconnect. When a reader falls behind, the oldest buffered event is dropped, so the newest always arrives. `State()` and `Network()` return the current state and network at any time.
 - **Reconnects.** The client reconnects with exponential backoff and gets the same address back. When the provider refuses the credential, the client asks the credential source once more, which covers expiry and rotation, and stops if the fresh credential is refused too.
 - **Network changes.** Call `NetworkChanged()` when the host's network changes, such as Wi-Fi to cellular, and the client reconnects at once instead of waiting for the old path to time out.
 - **Counters.** `Stats()` returns packets and bytes each way, reconnects, dropped packets and the current path.
@@ -125,15 +126,16 @@ What the client gives you:
 | [`connect-go/tun`](tun/tun.go) | Opens a `Device` on a TUN interface (`Create`), or on a descriptor that an OS VPN framework hands over (`FromFD`) |
 | [`connect-go/packetio`](packetio/packetio.go) | A `Device` without an interface: the application hands packets in with `SendPacket` and takes them out with `ReceivePacket`, as a mobile VPN extension with a packet flow needs |
 | [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
-| [`connect-go/masque/masquetest`](masque/masquetest/provider.go) | An in-process MASQUE provider for your tests. It speaks real CONNECT-IP over HTTP/3 and HTTP/2 on localhost, and can refuse HTTP/3, rotate its token and end sessions |
+| [`connect-go/masque/masquetest`](masque/masquetest/provider.go) | An in-process MASQUE provider for your tests. It speaks real CONNECT-IP over HTTP/3 and HTTP/2 on localhost, and can refuse HTTP/3, rotate its token, end sessions with a `SESSION_END` reason, change the network mid-session, support other contract versions and record the requests it gets |
 
 ## How a MASQUE connection works
 
 1. The client dials the provider over HTTP/3 (QUIC on UDP port 443). If that fails, or the provider refuses HTTP/3 with a 503, it uses HTTP/2 over TLS on TCP port 443.
-2. It sends an Extended CONNECT for `https://<authority>/.well-known/masque/ip/*/*/` with `Authorization: Bearer <credential>` and `Galactic-VPC: <namespace>/<name>`.
+2. It sends an Extended CONNECT for `https://<authority>/.well-known/masque/ip/*/*/` with `Authorization: Bearer <credential>`, `Galactic-VPC: <namespace>/<name>`, the contract version in `Galactic-Contract-Version`, and a random per-client `Galactic-Client-Id`, the same on every session of one client. A provider that doesn't support the version answers 400 with `Galactic-Contract-Versions`, and the client stops as `incompatible`.
 3. The provider checks the grant, assigns the connector a /96 prefix, and lists the destinations the connector may reach.
-4. The client reports these as a `connect.Network`: the first address of the /96, the routes, and an inner MTU of 1280 bytes. It then moves packets both ways between the tunnel and the device.
-5. On HTTP/2, the client tries HTTP/3 again after `masque.Config.H3Retry` (30 seconds by default, doubling after each failure, up to 15 minutes). Once the provider admits HTTP/3, the client moves the tunnel onto it without a reconnect.
+4. The client reports these as a `connect.Network`: the first address of the /96, the routes, and an inner MTU of 1280 bytes. It then moves packets both ways between the tunnel and the device, and sends only IPv6 packets from the prefix to a destination in the routes. If the provider later changes the assignment or the routes, the client reports the new network and applies it to the packet rules at once.
+5. On HTTP/2, the client tries HTTP/3 again after `masque.Config.H3Retry` (30 seconds by default, doubling after each failure, up to 15 minutes or `H3Retry` if that is longer; `masque.H3RetryOff` turns it off). Once the provider admits HTTP/3, the client moves the tunnel onto it without a reconnect.
+6. When the provider ends a session on purpose, it first sends a `SESSION_END` capsule with a reason. Another client taking over the connector stops the client as `replaced`; a retired credential makes it fetch the credential again; any other reason reconnects with backoff.
 
 The client always uses TLS 1.3 or later and verifies the provider's certificate, against the system roots or `masque.Config.RootCAs`. Tests against a provider with a throwaway certificate can call `masque.Config.InsecureSkipVerifyForTesting`, which nothing else should use.
 
@@ -143,9 +145,10 @@ The client always uses TLS 1.3 or later and verifies the provider's certificate,
 - **Configured by hand.** There is no connection profile from Datum's API yet. You set the endpoint, VPC and credential in `masque.Config` and the credential source.
 - **IPv6 only, one VPC, no DNS.** The provider carries IPv6 only, so IPv4-only workloads are unreachable. A client joins one VPC. Dial workloads by address.
 - **Moving back to HTTP/3 opens a new session.** The provider ends the HTTP/2 session as it admits the HTTP/3 one, so packets in flight during the swap can be lost. If the provider admits HTTP/3 and then refuses it with a 503 because its MTU probe failed, the tunnel reconnects.
-- **Replaced sessions look like dropped ones.** The provider can't yet say why it closed a session, so when another client takes over the connector, this client reconnects. The client doesn't report `ErrReplaced` until the provider can. While the provider replaces a session it answers HTTP/3 with a 503, which the client treats as HTTP/3 being refused, so the new session can start on HTTP/2 and move back to HTTP/3 only after `H3Retry`.
+- **Contract 0.2 needs a provider that speaks it.** The client sends `Galactic-Contract-Version: 0.2`, and contract versions below 1 are incompatible with each other. Against a provider that supports only 0.1 the client stops as `incompatible`. No provider release has been tested against this version; the tests use an in-process fixture.
+- **Two clients on one connector stop each other.** The provider keeps one session per connector. The client that took over keeps it, and the other stops as `replaced` instead of fighting for it.
 
-- **Contract scenarios still pending.** [CONFORMANCE.md](CONFORMANCE.md) maps each of the SDK contract's conformance scenarios to the tests that prove it. Seven are pending, among them network updates during a session and the contract version header.
+[CONFORMANCE.md](CONFORMANCE.md) maps each of the SDK contract's conformance scenarios to the tests that prove it. All of them are covered.
 
 ## Develop
 

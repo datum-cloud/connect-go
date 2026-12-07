@@ -20,6 +20,9 @@ const (
 	capsuleDatagram           = 0x00
 	capsuleAddressAssign      = 0x01
 	capsuleRouteAdvertisement = 0x03
+	// capsuleSessionEnd is the contract's SESSION_END, an 8-byte
+	// variable-length integer.
+	capsuleSessionEnd = 0x67616c02
 )
 
 func capsule(typ uint64, value []byte) []byte {

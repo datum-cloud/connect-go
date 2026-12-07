@@ -28,7 +28,22 @@ type fakeDriver struct {
 	mu       sync.Mutex
 	steps    []step
 	creds    []Credential
+	ids      []string // the client ID of each Run
 	released int
+	netchg   int // NetworkChanged calls
+}
+
+// NetworkChanged makes a fakeDriver a core.NetworkChanger.
+func (d *fakeDriver) NetworkChanged() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.netchg++
+}
+
+func (d *fakeDriver) clientIDs() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.ids...)
 }
 
 func (d *fakeDriver) Release() {
@@ -51,9 +66,10 @@ func newFake(d core.Driver, cfg Config) (*Client, error) {
 	return newClient(cfg, d), nil
 }
 
-func (d *fakeDriver) Run(ctx context.Context, _ Device, cred Credential, r core.Reporter) error {
+func (d *fakeDriver) Run(ctx context.Context, _ Device, cred Credential, clientID string, r core.Reporter) error {
 	d.mu.Lock()
 	d.creds = append(d.creds, cred)
+	d.ids = append(d.ids, clientID)
 	var s step
 	if len(d.steps) > 0 {
 		s, d.steps = d.steps[0], d.steps[1:]

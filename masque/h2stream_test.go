@@ -129,7 +129,7 @@ func openTestStream(t *testing.T, ctx context.Context, timing h2Timing, extra ..
 		}
 		peerErr <- err
 	}()
-	s, status, err := openH2Stream(ctx, client, "connect-ip", "example.test", templatePath, nil, timing)
+	s, status, _, err := openH2Stream(ctx, client, "connect-ip", "example.test", templatePath, nil, timing)
 	if err != nil {
 		t.Fatalf("openH2Stream: %v", err)
 	}
@@ -246,7 +246,7 @@ func TestH2InvalidSettings(t *testing.T) {
 		t.Run("handshake/"+st.String(), func(t *testing.T) {
 			client, peer := h2Conns(t)
 			go func() { _ = peer.accept(st) }()
-			_, _, err := openH2Stream(t.Context(), client, "connect-ip", "example.test", templatePath, nil, testTiming)
+			_, _, _, err := openH2Stream(t.Context(), client, "connect-ip", "example.test", templatePath, nil, testTiming)
 			if _, ok := errors.AsType[http2.ConnectionError](err); !ok {
 				t.Errorf("openH2Stream: %v, want a connection error", err)
 			}
@@ -337,7 +337,7 @@ func TestH2HandshakeContext(t *testing.T) {
 			ctx, cancel := tt.ctx()
 			defer cancel()
 			start := time.Now()
-			_, _, err := openH2Stream(ctx, client, "connect-ip", "example.test", templatePath, nil, testTiming)
+			_, _, _, err := openH2Stream(ctx, client, "connect-ip", "example.test", templatePath, nil, testTiming)
 			if !errors.Is(err, tt.want) {
 				t.Errorf("openH2Stream: %v, want %v", err, tt.want)
 			}

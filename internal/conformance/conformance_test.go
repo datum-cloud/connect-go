@@ -17,16 +17,20 @@ const root = "../.."
 
 func contractScenarios(t *testing.T) []Scenario {
 	t.Helper()
-	f, err := os.Open(filepath.Join("testdata", "contract.md"))
-	if err != nil {
-		t.Fatal(err)
+	var all []Scenario
+	for _, doc := range Documents {
+		f, err := os.Open(filepath.Join("testdata", filepath.FromSlash(doc)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := Scenarios(f)
+		f.Close()
+		if err != nil {
+			t.Fatalf("%s: %v", doc, err)
+		}
+		all = append(all, s...)
 	}
-	defer f.Close()
-	s, err := Scenarios(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
+	return all
 }
 
 func matrixRows(t *testing.T) []Row {
@@ -54,8 +58,8 @@ func plain(s string) string { return link.ReplaceAllString(s, "$1") }
 // scenario names a test, and every test it names exists.
 func TestMatrix(t *testing.T) {
 	scenarios := contractScenarios(t)
-	if len(scenarios) != 60 {
-		t.Errorf("the contract at %s has %d scenarios; contract 0.1 has 60", ContractRevision, len(scenarios))
+	if len(scenarios) != 75 {
+		t.Errorf("the contract at %s has %d scenarios; contract 0.2 has 75", ContractRevision, len(scenarios))
 	}
 	want := map[string]string{}
 	for _, s := range scenarios {
@@ -100,13 +104,14 @@ func TestMatrix(t *testing.T) {
 	}
 }
 
-// TestReplacedSessionPending checks that CORE-12 stays pending on #18 until
-// the provider can signal a replaced session.
-func TestReplacedSessionPending(t *testing.T) {
+// TestReplacedSessionCovered checks that CORE-12 is covered now that
+// contract 0.2 gives the provider a signal, SESSION_END, for a replaced
+// session.
+func TestReplacedSessionCovered(t *testing.T) {
 	for _, r := range matrixRows(t) {
 		if r.ID == "CORE-12" {
-			if r.Status != Pending || r.Issue != 18 {
-				t.Errorf("CORE-12 is %s on #%d, want pending on #18", r.Status, r.Issue)
+			if r.Status != Covered {
+				t.Errorf("CORE-12 is %s, want covered", r.Status)
 			}
 			return
 		}

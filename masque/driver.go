@@ -36,9 +36,9 @@ const maxPacket = 65535
 const handoffGrace = 5 * time.Second
 
 // dialFunc opens one session; Dial in production, a fake in tests.
-type dialFunc func(ctx context.Context, cfg Config, transport Transport, token string) (Session, error)
+type dialFunc func(ctx context.Context, cfg Config, h HTTP, token string) (Session, error)
 
-// driver is the MASQUE CONNECT-IP tunnel that a connect.Client runs; the
+// driver is the MASQUE CONNECT-IP transport that a connect.Client runs; the
 // Client builds it from its masque.Config. One driver serves one Client,
 // whose Runs never overlap: it keeps the HTTP/3 retry backoff and the
 // device reader across Runs.
@@ -60,7 +60,10 @@ type driver struct {
 	closed bool
 }
 
-var _ connect.Driver = (*driver)(nil)
+var (
+	_ connect.Driver         = (*driver)(nil)
+	_ connect.NetworkChanger = (*driver)(nil)
+)
 
 // init registers the driver's constructor with the connect package, which
 // imports masque and so always finds it registered.
@@ -81,7 +84,7 @@ func newDriver(cfg Config) (*driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &driver{cfg: cfg, dial: Dial, handoff: handoffGrace, h3Wait: cfg.H3Retry}, nil
+	return &driver{cfg: cfg, dial: Dial, handoff: handoffGrace, h3Wait: max(cfg.H3Retry, 0)}, nil
 }
 
 // Release stops the device reader and releases the packets it holds,
@@ -108,27 +111,41 @@ func (d *driver) Close() error {
 	return nil
 }
 
+// NetworkChanged forgets what the driver learned about the host's network:
+// that HTTP/3 failed, and how long to wait before moving back to it.
+func (d *driver) NetworkChanged() {
+	d.mu.Lock()
+	d.h3Next = time.Time{}
+	d.h3Wait = max(d.cfg.H3Retry, 0)
+	d.mu.Unlock()
+}
+
 // Run opens one session and forwards packets between it and dev until
 // either side fails. It tries HTTP/3 first unless configured otherwise, and
 // HTTP/2 when HTTP/3 fails or the provider refuses it with 503, which it
 // does when the path can't carry its inner MTU probe. A 401 or 403 returns
 // an error wrapping connect.ErrCredentialRefused, which the Client answers
-// by refetching the credential.
+// by refetching the credential, and a 400 with a galactic-contract-versions
+// header returns an error wrapping connect.ErrIncompatibleContract.
 //
 // A tunnel that fell back to HTTP/2 tries HTTP/3 again after
 // Config.H3Retry. When the provider admits the HTTP/3 session, Run moves
 // the packet loop onto it and closes the HTTP/2 session, without a
-// reconnect: it reports the tunnel up on the preferred path and keeps the
-// same address. The provider allows one session per connector and ends the
-// HTTP/2 session as it admits the new one, so if HTTP/3 then fails, as it
-// does when the path can't carry the MTU probe, Run returns and the Client
-// reconnects. If the HTTP/2 session ends and the HTTP/3 session doesn't
-// follow within a few seconds, Run gives up the attempt and returns. A 401
-// or 403 on the move back also ends Run with an error wrapping
-// connect.ErrCredentialRefused.
+// reconnect: it reports the tunnel up on the preferred path with the
+// network the new session assigned. The provider allows one session per
+// connector and ends the HTTP/2 session as it admits the new one, so if
+// HTTP/3 then fails, as it does when the path can't carry the MTU probe, Run
+// returns and the Client reconnects. If the HTTP/2 session ends and the
+// HTTP/3 session doesn't follow within a few seconds, Run gives up the
+// attempt and returns. A 401 or 403 on the move back also ends Run with an
+// error wrapping connect.ErrCredentialRefused.
+//
+// When the provider ends a session with a SESSION_END capsule, Run returns a
+// *connect.SessionEndedError with its reason, except where a move treats an
+// end of the old session as part of the handoff.
 //
 // Failed HTTP/3 attempts back off, across reconnects, up to 15 minutes.
-// With TransportAuto, a reconnect inside the current backoff window goes
+// With HTTPAuto, a reconnect inside the current backoff window goes
 // straight to HTTP/2 instead of waiting for HTTP/3 to fail again, and
 // relies on the move back to return to HTTP/3. An HTTP/3 session that
 // comes up starts the backoff over.
@@ -142,7 +159,7 @@ func (d *driver) Close() error {
 // Run returns only after every goroutine it started has stopped, so it
 // uses neither r nor dev afterwards. A dev.Write that never returns
 // therefore keeps Run from returning.
-func (d *driver) Run(ctx context.Context, dev connect.Device, cred connect.Credential, r connect.Reporter) error {
+func (d *driver) Run(ctx context.Context, dev connect.Device, cred connect.Credential, clientID string, r connect.Reporter) error {
 	token, ok := cred.(connect.BearerToken)
 	if !ok || token == "" {
 		return fmt.Errorf("masque: need a non-empty connect.BearerToken credential, got %T", cred)
@@ -158,63 +175,80 @@ func (d *driver) Run(ctx context.Context, dev connect.Device, cred connect.Crede
 	if d.cfg.insecureSkipVerify {
 		log.Warn("certificate verification is off: InsecureSkipVerifyForTesting is for tests only")
 	}
-	sess, fallback, err := d.connect(ctx, string(token), log)
+	cfg := d.cfg
+	if clientID != "" {
+		cfg = cfg.withClientID(clientID)
+	}
+	sess, fallback, err := d.connect(ctx, cfg, string(token), log)
 	if err != nil {
 		return err
 	}
-	if sess.Transport() == TransportH3 {
+	if sess.HTTP() == HTTPH3 {
 		d.h3Up()
 	}
-	path := connect.Path{Transport: string(sess.Transport()), Fallback: fallback}
+	path := connect.Path{Transport: string(sess.HTTP()), Fallback: fallback}
+	countDrops(sess, r)
 	r.Up(sess.Network(), path)
-	moveBack := fallback && d.cfg.Transport == TransportAuto && d.cfg.H3Retry > 0
-	return d.forward(ctx, sess, path, pump, string(token), moveBack, r)
+	moveBack := fallback && cfg.HTTP == HTTPAuto && cfg.H3Retry > 0
+	return d.forward(ctx, cfg, sess, path, pump, string(token), moveBack, r)
 }
 
-// connect opens a session on the first transport that admits it. fallback
+// countDrops has s count the received packets it drops through r.
+func countDrops(s Session, r connect.Reporter) {
+	if dc, ok := s.(dropReporter); ok {
+		dc.setDropCounter(r.Dropped)
+	}
+}
+
+// connect opens a session on the first HTTP version that admits it. fallback
 // is true when HTTP/3 was tried, or skipped while it backs off, and HTTP/2
 // used instead.
-func (d *driver) connect(ctx context.Context, token string, log *slog.Logger) (Session, bool, error) {
-	transports := []Transport{TransportH3, TransportH2}
+func (d *driver) connect(ctx context.Context, cfg Config, token string, log *slog.Logger) (Session, bool, error) {
+	versions := []HTTP{HTTPH3, HTTPH2}
 	skipped := false
-	switch d.cfg.Transport {
-	case TransportH3:
-		transports = []Transport{TransportH3}
-	case TransportH2:
-		transports = []Transport{TransportH2}
+	switch cfg.HTTP {
+	case HTTPH3:
+		versions = []HTTP{HTTPH3}
+	case HTTPH2:
+		versions = []HTTP{HTTPH2}
 	default:
 		if wait := d.h3Backoff(); wait > 0 {
 			// HTTP/3 failed recently; the move back tries it again.
 			log.Info("skipping HTTP/3 while it backs off", "retry_in", wait)
-			transports = []Transport{TransportH2}
+			versions = []HTTP{HTTPH2}
 			skipped = true
 		}
 	}
 	var lastErr error
-	for i, t := range transports {
-		sess, err := d.dial(ctx, d.cfg, t, token)
+	for i, h := range versions {
+		sess, err := d.dial(ctx, cfg, h, token)
 		if err == nil {
 			return sess, i > 0 || skipped, nil
 		}
 		lastErr = err
 		if se, ok := errors.AsType[*StatusError](err); ok {
+			if ierr := se.incompatibleContract(); ierr != nil {
+				// The provider doesn't support this contract version;
+				// another HTTP version won't change that.
+				return nil, false, ierr
+			}
 			switch se.Code {
 			case http.StatusUnauthorized, http.StatusForbidden:
 				// Expired (401), or rotated, disabled or retired (403):
 				// the Client decides, after one refetch.
 				return nil, false, fmt.Errorf("%w: %w", connect.ErrCredentialRefused, err)
 			case http.StatusBadRequest, http.StatusNotFound, http.StatusMisdirectedRequest:
-				// A configuration problem; another transport won't help.
+				// A configuration problem; another HTTP version won't help.
 				return nil, false, err
 			}
 		}
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		if t == TransportH3 && d.cfg.Transport == TransportAuto {
+		if h == HTTPH3 && cfg.HTTP == HTTPAuto {
 			d.h3Missed()
 		}
-		log.Info("transport failed", "transport", t, "err", err)
+		log.Info("HTTP version failed", "http", h, "err", err)
 	}
 	return nil, false, lastErr
 }
@@ -222,16 +256,20 @@ func (d *driver) connect(ctx context.Context, token string, log *slog.Logger) (S
 // h3Up starts the HTTP/3 retry backoff over: an HTTP/3 session is up.
 func (d *driver) h3Up() {
 	d.mu.Lock()
-	d.h3Wait = d.cfg.H3Retry
+	d.h3Wait = max(d.cfg.H3Retry, 0)
 	d.h3Next = time.Time{}
 	d.mu.Unlock()
 }
 
 // h3Missed records that HTTP/3 failed on connect: it isn't tried again
-// until the current wait has passed.
+// until the current wait has passed, or 30 seconds when moving back is off.
 func (d *driver) h3Missed() {
 	d.mu.Lock()
-	d.h3Next = time.Now().Add(d.h3Wait)
+	skip := d.h3Wait
+	if skip <= 0 {
+		skip = defaultH3Retry
+	}
+	d.h3Next = time.Now().Add(skip)
 	d.mu.Unlock()
 }
 
@@ -253,20 +291,19 @@ func (d *driver) nextH3Wait() time.Duration {
 	return d.h3Wait
 }
 
-// h3Failed doubles the wait before the next attempt and returns it.
+// h3Failed doubles the wait before the next attempt, up to 15 minutes or
+// Config.H3Retry if that is longer, and returns it.
 func (d *driver) h3Failed() time.Duration {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.h3Wait = min(max(d.h3Wait, d.cfg.H3Retry)*2, maxH3Retry)
+	d.h3Wait = min(max(d.h3Wait, d.cfg.H3Retry)*2, max(maxH3Retry, d.cfg.H3Retry))
 	d.h3Next = time.Now().Add(d.h3Wait)
 	return d.h3Wait
 }
 
-// active is the session packets currently go through, with the prefix its
-// sources must come from.
+// active is the session packets currently go through.
 type active struct {
-	sess   Session
-	prefix netip.Prefix
+	sess Session
 }
 
 // sessionEnd reports that reading from or writing to sess failed. device is
@@ -289,18 +326,25 @@ func credentialRefused(err error) bool {
 	return ok && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden)
 }
 
+// endsRun reports whether err is a session the provider ended with a reason
+// that ends the Run whether or not a move is in progress: another client
+// took over the connector (1), or the credential was retired (2).
+func endsRun(err error) bool {
+	se, ok := errors.AsType[*connect.SessionEndedError](err)
+	return ok && (se.Reason == connect.EndReplaced || se.Reason == connect.EndCredential)
+}
+
 // forward moves packets both ways through the current session until it
 // fails, ctx ends, or the device fails. With moveBack it tries HTTP/3 on a
 // timer and, once a session is admitted, moves the packet loop onto it. It
 // returns once every goroutine it started has stopped.
 //
-// When the current session adds routes that arrived after it was reported,
-// forward reports Up again with the session's network and path, so the
-// caller can install them.
-func (d *driver) forward(ctx context.Context, first Session, path connect.Path, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
+// Each time the current session's network changes, forward reports Up again
+// with the session's network and path, so the caller can apply it.
+func (d *driver) forward(ctx context.Context, cfg Config, first Session, path connect.Path, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var cur atomic.Pointer[active]
-	cur.Store(&active{sess: first, prefix: first.Network().Prefix})
+	cur.Store(&active{sess: first})
 	var wg sync.WaitGroup
 	defer func() {
 		cancel()
@@ -336,7 +380,8 @@ func (d *driver) forward(ctx context.Context, first Session, path connect.Path, 
 		pending   error // the HTTP/2 session ended while an upgrade ran
 		missed    error // the last upgrade failed, at missedAt
 		missedAt  time.Time
-		updates   = networkUpdates(first) // closes when the current session adds late routes
+		updates   = networkUpdates(first) // signals each change of the current session's network
+		reported  = first.Network()       // what the caller was last told
 	)
 	defer func() {
 		if grace != nil {
@@ -365,7 +410,9 @@ func (d *driver) forward(ctx context.Context, first Session, path connect.Path, 
 			if e.sess != cur.Load().sess {
 				continue // a session this loop already replaced
 			}
-			if errors.Is(e.err, errNetworkChanged) {
+			if endsRun(e.err) {
+				// Reasons 1 and 2 mean the same during a move: the run
+				// ends, and the move with it.
 				return e.err
 			}
 			if upgrading {
@@ -387,10 +434,14 @@ func (d *driver) forward(ctx context.Context, first Session, path connect.Path, 
 			return e.err
 
 		case <-updates:
-			updates = nil // a session adds late routes at most once
 			sess := cur.Load().sess
-			log.Info("provider advertised routes after the session came up", "routes", sess.Network().Routes)
-			r.Up(sess.Network(), path)
+			nw := sess.Network()
+			if sameNetwork(nw, reported) {
+				continue // an update that changed nothing the caller sees
+			}
+			reported = nw
+			log.Info("provider updated the network", "network", nw.String())
+			r.Up(nw, path)
 
 		case <-graceC:
 			// Returning cancels the attempt, and waits for it.
@@ -400,7 +451,7 @@ func (d *driver) forward(ctx context.Context, first Session, path connect.Path, 
 			retryC = nil
 			upgrading = true
 			wg.Go(func() {
-				s, err := d.dial(ctx, d.cfg, TransportH3, token)
+				s, err := d.dial(ctx, cfg, HTTPH3, token)
 				select {
 				case upgrades <- upgrade{sess: s, err: err}:
 				case <-ctx.Done():
@@ -417,6 +468,11 @@ func (d *driver) forward(ctx context.Context, first Session, path connect.Path, 
 				grace, graceC = nil, nil
 			}
 			if u.err != nil {
+				if endsRun(u.err) {
+					// The new session ended with reason 1 or 2 before the
+					// move completed: as on the old session, the run ends.
+					return u.err
+				}
 				if credentialRefused(u.err) {
 					// Not a path problem: the Client must refetch the
 					// credential, which a reconnect does.
@@ -436,7 +492,8 @@ func (d *driver) forward(ctx context.Context, first Session, path connect.Path, 
 				continue
 			}
 			d.h3Up()
-			old := cur.Swap(&active{sess: u.sess, prefix: u.sess.Network().Prefix})
+			countDrops(u.sess, r)
+			old := cur.Swap(&active{sess: u.sess})
 			select {
 			case swapped <- struct{}{}:
 			default:
@@ -445,19 +502,21 @@ func (d *driver) forward(ctx context.Context, first Session, path connect.Path, 
 			_ = old.sess.Close()
 			pending = nil
 			updates = networkUpdates(u.sess)
-			path = connect.Path{Transport: string(u.sess.Transport())}
+			path = connect.Path{Transport: string(u.sess.HTTP())}
+			reported = u.sess.Network()
 			log.Info("moved back to HTTP/3 without a reconnect")
-			r.Up(u.sess.Network(), path)
+			r.Up(reported, path)
 		}
 	}
 }
 
 // send writes each packet the pump reads through the current session until
-// ctx ends or the device fails. A write error is reported against the
-// session it happened on, so one that a newer session replaced is ignored.
-// A packet that couldn't be sent goes to the session that replaces the
-// failed one, or back to the pump for the next Run once ctx ends, so a
-// reconnect loses no packet.
+// ctx ends or the device fails. A packet the session doesn't send is counted
+// as dropped, not sent. A write error is reported against the session it
+// happened on, so one that a newer session replaced is ignored. A packet
+// that couldn't be sent goes to the session that replaces the failed one, or
+// back to the pump for the next Run once ctx ends, so a reconnect loses no
+// packet.
 func send(ctx context.Context, pump *devicePump, cur *atomic.Pointer[active], swapped <-chan struct{}, report func(sessionEnd), r connect.Reporter) {
 	icmpBuf := make([]byte, deviceOffset+maxPacket)
 	for {
@@ -483,16 +542,17 @@ func send(ctx context.Context, pump *devicePump, cur *atomic.Pointer[active], sw
 		}
 		for {
 			a := cur.Load()
-			if !sourcedFrom(pkt, a.prefix) {
-				// The kernel's own link-local traffic (router
-				// solicitations, MLD) and anything else the provider
-				// would refuse.
-				r.Dropped()
-				break
-			}
-			icmp, err := a.sess.WritePacket(pkt)
+			sent, icmp, err := a.sess.WritePacket(pkt)
 			if err == nil {
-				r.Sent(len(pkt))
+				if sent {
+					r.Sent(len(pkt))
+				} else {
+					// Outside the assigned prefix or the routes, out of
+					// hop limit, or too big: the kernel's own link-local
+					// traffic (router solicitations, MLD) and anything else
+					// the provider would refuse.
+					r.Dropped()
+				}
 				if len(icmp) > 0 {
 					// An ICMP error for the packet's sender, such as
 					// Packet Too Big.
@@ -515,7 +575,9 @@ func send(ctx context.Context, pump *devicePump, cur *atomic.Pointer[active], sw
 }
 
 // receive writes the packets s delivers to dev until either fails. device
-// is true when the device failed.
+// is true when the device failed. A session's own end, such as its
+// SESSION_END, comes back unchanged inside the error, so the caller can
+// tell the reason.
 func receive(s Session, dev connect.Device, r connect.Reporter) (device bool, err error) {
 	buf := make([]byte, deviceOffset+maxPacket)
 	out := [][]byte{nil}
