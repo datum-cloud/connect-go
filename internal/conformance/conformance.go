@@ -6,11 +6,12 @@
 // scenarios and the repository's CONFORMANCE.md matrix, which maps each
 // scenario to the tests that prove it.
 //
-// testdata/contract.md is a copy of the contract at ContractRevision. The
-// conformance workflow checks that it matches the upstream document, and
-// TestMatrix checks the matrix against it, so moving the pin means
-// replacing the copy, updating ContractRevision and doc.go, and remapping
-// the scenarios that changed.
+// The files under testdata are copies of the contract's documents at
+// ContractRevision: contract.md and each transport document under
+// transports/. The conformance workflow checks that they match the upstream
+// documents, and TestMatrix checks the matrix against them, so moving the
+// pin means replacing the copies, updating ContractRevision and doc.go, and
+// remapping the scenarios that changed.
 package conformance
 
 import (
@@ -25,10 +26,11 @@ import (
 const (
 	// ContractRevision is the enhancements repository commit of the
 	// contract this SDK is tested against.
-	ContractRevision = "1f635f65b2e8aaac49bb3c187aec39b94cd3163f"
+	ContractRevision = "7d0fadfd64383b2358d0bd5ea03da0ae73d1c473"
 
 	contractRepo = "datum-cloud/enhancements"
-	contractPath = "enhancements/networking/connectors/sdks/contract.md"
+	contractDir  = "enhancements/networking/connectors/sdks/"
+	contractPath = contractDir + "contract.md"
 
 	// ContractURL is the contract at ContractRevision, as the package
 	// documentation and CONFORMANCE.md link to it.
@@ -40,6 +42,22 @@ const (
 	// IssueURL prefixes the issue a pending scenario links to.
 	IssueURL = "https://github.com/datum-cloud/connect-go/issues/"
 )
+
+// Documents lists the documents of the contract, relative to the directory
+// that holds contract.md and to testdata, in the order their scenarios are
+// read: the contract itself, then one document for each transport. A
+// version of the contract is the whole set.
+var Documents = []string{"contract.md", "transports/masque.md"}
+
+// DocumentURL is the document at ContractRevision, as a link for a reader.
+func DocumentURL(doc string) string {
+	return "https://github.com/" + contractRepo + "/blob/" + ContractRevision + "/" + contractDir + doc
+}
+
+// DocumentRawURL serves the document at ContractRevision as plain text.
+func DocumentRawURL(doc string) string {
+	return "https://raw.githubusercontent.com/" + contractRepo + "/" + ContractRevision + "/" + contractDir + doc
+}
 
 // Scenario is one row of the contract's conformance tables.
 type Scenario struct {

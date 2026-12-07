@@ -26,8 +26,12 @@ func validInboundIPv6(pkt []byte, prefix netip.Prefix) bool {
 	return ok && prefix.Contains(dst)
 }
 
-// allowedOutboundIPv6 checks the route policy that applied when the session
-// started. ICMPv6 and non-initial fragments can use any matching route.
+// allowedOutboundIPv6 checks the advertised routes: pkt is a well-formed IPv6
+// packet whose destination is inside a range, and whose protocol the range
+// allows. The contract's route table can't express a range's protocol, and
+// the provider enforces it, but a client that checks it too sends nothing
+// the provider would refuse. ICMPv6 and non-initial fragments can use any
+// matching route. An empty set of ranges allows no destination.
 func allowedOutboundIPv6(pkt []byte, ranges []ipRange) bool {
 	dst, proto, ok := ipv6Destination(pkt)
 	if !ok {

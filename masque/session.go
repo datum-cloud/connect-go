@@ -6,43 +6,54 @@ package masque
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
-	"time"
+	"strings"
 
 	connect "go.datum.net/connect-go/internal/core"
 )
 
-// Session is one open CONNECT-IP tunnel.
+// Session is one open CONNECT-IP session, the tunnel a Client forwards
+// packets through.
+//
+// The provider may change the session's network while it is open: Network
+// then returns the new one, and the packet rules apply to it at once. The
+// provider ends a session on purpose with a SESSION_END capsule, and then
+// ReadPacket and WritePacket fail with an error that wraps
+// [connect.ErrReplaced] when another client took over the connector. Use
+// errors.As with the core package's SessionEndedError for the other reasons.
 type Session interface {
-	// ReadPacket reads one IP packet from the provider. It returns
-	// io.ErrShortBuffer when the packet does not fit in b.
+	// ReadPacket reads one IPv6 packet from the provider, one addressed to
+	// the assigned prefix. It returns io.ErrShortBuffer when the packet does
+	// not fit in b.
 	ReadPacket(b []byte) (int, error)
-	// WritePacket sends one IP packet to the provider. A non-nil icmp is an
-	// ICMP error to deliver back to the packet's sender.
-	WritePacket(b []byte) (icmp []byte, err error)
-	// Network is the assignment the provider made for this session. A
-	// change to the provider's address assignment or routes ends the session.
-	// When the provider's first routes arrive after Dial has returned, they
-	// are added once, and a later call returns them.
+	// WritePacket sends one IPv6 packet to the provider. It sends it only
+	// from the assigned prefix to a destination in the routes, with its hop
+	// limit decremented in the copy that goes out, and reports sent false,
+	// and no error, for a packet it dropped instead. A non-nil icmp is an
+	// ICMP error to deliver back to the packet's sender, such as a Packet
+	// Too Big for a packet that is too large to send.
+	WritePacket(b []byte) (sent bool, icmp []byte, err error)
+	// Network is the network the provider assigned this session, as it
+	// stands now.
 	Network() connect.Network
-	// Transport is how this session reached the provider.
-	Transport() Transport
+	// HTTP is the HTTP version this session runs on.
+	HTTP() HTTP
 	// Close ends the session.
 	Close() error
 }
 
-// networkUpdater is a Session that can add its first routes after Dial
-// returned. networkUpdates closes when it does.
+// networkUpdater is a Session that follows the provider's changes to its
+// network after Dial returned. The channel gets a signal each time the
+// network changed; Network returns the latest.
 type networkUpdater interface {
 	networkUpdates() <-chan struct{}
 }
 
-// networkUpdates returns the channel that closes when s adds late routes to
-// its network, or nil when s never does.
+// networkUpdates returns the channel that signals when s's network changes,
+// or nil when s never does.
 func networkUpdates(s Session) <-chan struct{} {
 	if u, ok := s.(networkUpdater); ok {
 		return u.networkUpdates()
@@ -50,48 +61,84 @@ func networkUpdates(s Session) <-chan struct{} {
 	return nil
 }
 
-// StatusError is a request the provider refused.
+// dropReporter is a Session that drops received packets that break the
+// contract's packet rules, and counts them through the function it is given.
+type dropReporter interface {
+	setDropCounter(func())
+}
+
+// StatusError is a request the provider refused. It matches
+// [connect.ErrProviderStatus].
 type StatusError struct {
-	Transport Transport
-	Code      int
+	// HTTP is the HTTP version the request used.
+	HTTP HTTP
+	// Code is the HTTP status.
+	Code int
+	// Versions lists the contract versions in the response's
+	// galactic-contract-versions header, when it has one.
+	Versions []string
+
+	hasVersions bool // the response had a galactic-contract-versions header
 }
 
 func (e *StatusError) Error() string {
-	return fmt.Sprintf("masque: provider refused the %s request: %d %s", e.Transport, e.Code, http.StatusText(e.Code))
+	return fmt.Sprintf("masque: provider refused the %s request: %d %s", e.HTTP, e.Code, http.StatusText(e.Code))
+}
+
+// Is reports whether target is [connect.ErrProviderStatus].
+func (e *StatusError) Is(target error) bool { return target == connect.ErrProviderStatus }
+
+// newStatusError builds the error for a refused request from the response's
+// status and headers.
+func newStatusError(h HTTP, code int, header http.Header) *StatusError {
+	e := &StatusError{HTTP: h, Code: code}
+	if values := header.Values("Galactic-Contract-Versions"); len(values) > 0 {
+		e.hasVersions = true
+		for _, v := range values {
+			for part := range strings.SplitSeq(v, ",") {
+				if part = strings.TrimSpace(part); part != "" {
+					e.Versions = append(e.Versions, part)
+				}
+			}
+		}
+	}
+	return e
+}
+
+// incompatibleContract returns the error for a provider that refused the
+// SDK's contract version with a 400 and a galactic-contract-versions header,
+// or nil for any other refusal.
+func (e *StatusError) incompatibleContract() error {
+	if e.Code != http.StatusBadRequest || !e.hasVersions {
+		return nil
+	}
+	return &connect.IncompatibleContractError{Version: connect.ContractVersion, Supported: e.Versions}
 }
 
 // ErrNoAssignment means the provider admitted the request but assigned no
-// address in time.
-var ErrNoAssignment = errors.New("masque: no address assignment from the provider")
+// IPv6 address in time, or took it away. It is [connect.ErrNoAssignment].
+var ErrNoAssignment = connect.ErrNoAssignment
 
-var errNetworkChanged = errors.New("masque: provider changed the tunnel address assignment or routes")
-
-// assignmentWait bounds how long a session waits for ADDRESS_ASSIGN, and
-// routeGrace how much longer it waits for ROUTE_ADVERTISEMENT after that.
-const (
-	assignmentWait = 10 * time.Second
-	routeGrace     = 2 * time.Second
-)
-
-// Dial opens one session over transport, which must be TransportH3 or
-// TransportH2, with token as the bearer credential. Most callers use a
-// connect.Client instead, which adds fallback, credential refresh and
-// reconnects. A configuration error wraps connect.ErrInvalidConfig.
+// Dial opens one session over HTTP version h, which must be HTTPH3 or
+// HTTPH2, with token as the bearer credential. Most callers use a
+// connect.Client instead, which adds fallback, moves between HTTP versions,
+// credential refresh and reconnects. A configuration error wraps
+// connect.ErrInvalidConfig.
 //
 // Dial rejects advertisements with more than 1024 address ranges or
 // advertisements whose ranges expand to more than 1024 IPv6 prefixes.
-func Dial(ctx context.Context, cfg Config, transport Transport, token string) (Session, error) {
+func Dial(ctx context.Context, cfg Config, h HTTP, token string) (Session, error) {
 	cfg, err := cfg.withDefaults()
 	if err != nil {
 		return nil, err
 	}
-	switch transport {
-	case TransportH3:
+	switch h {
+	case HTTPH3:
 		return dialH3(ctx, cfg, token)
-	case TransportH2:
+	case HTTPH2:
 		return dialH2(ctx, cfg, token)
 	default:
-		return nil, fmt.Errorf("masque: Dial needs h3 or h2, not %q", transport)
+		return nil, fmt.Errorf("masque: Dial needs h3 or h2, not %q", h)
 	}
 }
 

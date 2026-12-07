@@ -22,8 +22,8 @@ const pinnedContract = conformance.ContractURL
 
 func TestContractVersion(t *testing.T) {
 	v := connect.ContractVersion
-	if v != "0.1" {
-		t.Fatalf("ContractVersion = %q, want %q", v, "0.1")
+	if v != "0.2" {
+		t.Fatalf("ContractVersion = %q, want %q", v, "0.2")
 	}
 }
 
@@ -49,5 +49,5 @@ func TestPackageDocStatesContractVersion(t *testing.T) {
 // ExampleContractVersion prints the contract version this SDK meets.
 func ExampleContractVersion() {
 	fmt.Println(connect.ContractVersion)
-	// Output: 0.1
+	// Output: 0.2
 }

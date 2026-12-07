@@ -99,10 +99,13 @@ tasks:
 
   conformance:contract:
     desc: >-
-      Check that internal/conformance/testdata/contract.md is the SDK
-      contract at the revision connect-go pins
+      Check that the documents under internal/conformance/testdata are the
+      SDK contract's documents at the revision connect-go pins
     cmds:
-      - curl -fsSL "$(go run ./internal/conformance/cmd/report -contract-url)" | cmp - internal/conformance/testdata/contract.md
+      - |
+        go run ./internal/conformance/cmd/report -document-urls | while read -r doc url; do
+          curl -fsSL "$url" | cmp - "internal/conformance/testdata/$doc" || exit 1
+        done
 
   coverage:
     desc: Show coverage per function and in total, from the last task test

@@ -28,9 +28,13 @@
 //
 // # Contract version
 //
-// This package targets the Datum Connect SDK contract 0.1, the version
+// This package targets the Datum Connect SDK contract 0.2, the version
 // [ContractVersion] reports at run time. The contract defines the client's
-// states, credentials and MASQUE wire behavior; see [the pinned contract].
+// states, credentials and session behavior, and each tunnel protocol's wire
+// behavior in a transport document, MASQUE's among them; see [the pinned
+// contract] and [the MASQUE transport]. While the contract is below version
+// 1, each minor version is incompatible with the others.
 //
-// [the pinned contract]: https://github.com/datum-cloud/enhancements/blob/1f635f65b2e8aaac49bb3c187aec39b94cd3163f/enhancements/networking/connectors/sdks/contract.md
+// [the pinned contract]: https://github.com/datum-cloud/enhancements/blob/7d0fadfd64383b2358d0bd5ea03da0ae73d1c473/enhancements/networking/connectors/sdks/contract.md
+// [the MASQUE transport]: https://github.com/datum-cloud/enhancements/blob/7d0fadfd64383b2358d0bd5ea03da0ae73d1c473/enhancements/networking/connectors/sdks/transports/masque.md
 package connect

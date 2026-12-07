@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -111,7 +112,7 @@ var (
 // status outside 2xx the stream is already closed. When ctx ends first, the
 // error wraps ctx.Err(). The open stream uses timing for its write bounds
 // and liveness check.
-func openH2Stream(ctx context.Context, conn net.Conn, protocol, authority, path string, header map[string]string, timing h2Timing) (*h2Stream, int, error) {
+func openH2Stream(ctx context.Context, conn net.Conn, protocol, authority, path string, header map[string]string, timing h2Timing) (*h2Stream, int, http.Header, error) {
 	// The context ends the handshake through stop; the deadline is a
 	// backstop that also applies when the context has none.
 	deadline := time.Now().Add(h2HandshakeTimeout)
@@ -139,8 +140,9 @@ func openH2Stream(ctx context.Context, conn net.Conn, protocol, authority, path 
 
 	err := s.handshake(protocol, authority, path, header)
 	status := 0
+	var rspHeader http.Header
 	if err == nil {
-		status, err = s.awaitResponse()
+		status, rspHeader, err = s.awaitResponse()
 	}
 	// Stop the context's hook before touching the deadline: once it has
 	// run, the context ended, whatever the handshake returned.
@@ -149,19 +151,19 @@ func openH2Stream(ctx context.Context, conn net.Conn, protocol, authority, path 
 	}
 	if err != nil {
 		_ = conn.Close()
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
 	if status < 200 || status > 299 {
 		_ = conn.Close()
-		return nil, status, nil
+		return nil, status, rspHeader, nil
 	}
 	s.body, s.pw = io.Pipe()
 	s.writeTimeout = timing.write
 	s.lastRead.Store(time.Now().UnixNano())
 	go s.readLoop()
 	go s.keepAlive()
-	return s, status, nil
+	return s, status, rspHeader, nil
 }
 
 // handshake sends the preface, our settings and the request headers, and
@@ -233,11 +235,11 @@ func (s *h2Stream) handshake(protocol, authority, path string, header map[string
 
 // awaitResponse reads frames until the response headers arrive and returns
 // their status.
-func (s *h2Stream) awaitResponse() (int, error) {
+func (s *h2Stream) awaitResponse() (int, http.Header, error) {
 	for {
 		f, err := s.fr.ReadFrame()
 		if err != nil {
-			return 0, fmt.Errorf("HTTP/2 response: %w", err)
+			return 0, nil, fmt.Errorf("HTTP/2 response: %w", err)
 		}
 		switch f := f.(type) {
 		case *http2.MetaHeadersFrame:
@@ -246,19 +248,23 @@ func (s *h2Stream) awaitResponse() (int, error) {
 			}
 			status, err := strconv.Atoi(f.PseudoValue("status"))
 			if err != nil {
-				return 0, fmt.Errorf("HTTP/2 response: bad :status %q", f.PseudoValue("status"))
+				return 0, nil, fmt.Errorf("HTTP/2 response: bad :status %q", f.PseudoValue("status"))
 			}
 			if status >= 100 && status < 200 {
 				continue // an informational response; the final one follows
 			}
-			return status, nil
+			header := http.Header{}
+			for _, hf := range f.RegularFields() {
+				header.Add(hf.Name, hf.Value)
+			}
+			return status, header, nil
 		case *http2.RSTStreamFrame:
 			if f.StreamID == h2StreamID {
-				return 0, fmt.Errorf("HTTP/2 response: stream reset: %v", f.ErrCode)
+				return 0, nil, fmt.Errorf("HTTP/2 response: stream reset: %v", f.ErrCode)
 			}
 		default:
 			if err := s.handleControl(f); err != nil {
-				return 0, err
+				return 0, nil, err
 			}
 		}
 	}

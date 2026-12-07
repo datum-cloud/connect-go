@@ -18,7 +18,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
@@ -132,7 +131,7 @@ func TestH3MalformedControlCapsuleEndsSession(t *testing.T) {
 	})
 	cfg.DialTimeout = 2 * time.Second
 
-	sess, err := masque.Dial(t.Context(), cfg, masque.TransportH3, "token")
+	sess, err := masque.Dial(t.Context(), cfg, masque.HTTPH3, "token")
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -160,7 +159,7 @@ func TestH3MalformedControlCapsuleEndsSession(t *testing.T) {
 func TestH3DialTimeoutBoundsRequest(t *testing.T) {
 	cfg, reached := silentH3(t)
 	start := time.Now()
-	_, err := masque.Dial(t.Context(), cfg, masque.TransportH3, "token")
+	_, err := masque.Dial(t.Context(), cfg, masque.HTTPH3, "token")
 	elapsed := time.Since(start)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("Dial: %v, want a deadline error", err)
@@ -179,7 +178,7 @@ func TestH3SessionOutlivesDialTimeout(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
 	cfg := p.Config()
 	cfg.DialTimeout = 500 * time.Millisecond
-	sess, err := masque.Dial(t.Context(), cfg, masque.TransportH3, p.Token())
+	sess, err := masque.Dial(t.Context(), cfg, masque.HTTPH3, p.Token())
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -192,7 +191,7 @@ func TestH3PacketShortBuffer(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	sess, err := masque.Dial(ctx, p.Config(), masque.TransportH3, p.Token())
+	sess, err := masque.Dial(ctx, p.Config(), masque.HTTPH3, p.Token())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +200,7 @@ func TestH3PacketShortBuffer(t *testing.T) {
 	if n, err := sess.ReadPacket(make([]byte, 20)); n != 0 || !errors.Is(err, io.ErrShortBuffer) {
 		t.Fatalf("ReadPacket with a buffer shorter than the IPv6 header = %d, %v", n, err)
 	}
-	if _, err := sess.WritePacket(masquetest.EchoRequest(sess.Network().Address, workload, 1, 1)); err != nil {
+	if _, _, err := sess.WritePacket(masquetest.EchoRequest(sess.Network().Address, workload, 1, 1)); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := sess.ReadPacket(make([]byte, 40)); n != 0 || !errors.Is(err, io.ErrShortBuffer) {
@@ -210,13 +209,18 @@ func TestH3PacketShortBuffer(t *testing.T) {
 	pingSession(t, sess, 2)
 }
 
-func TestH3WithdrawalEndsSession(t *testing.T) {
+// TestH3WithdrawalOfTheAssignmentEndsSessionAndOfRoutesDoesNot covers the
+// contract's Network updates: an update that assigns no IPv6 prefix ends the
+// session, with NoAssignment, while an update that withdraws the routes is
+// only an update, and the session stays up with no routes.
+func TestH3WithdrawalOfTheAssignmentEndsSessionAndOfRoutesDoesNot(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		withdraw func(*connectip.Conn) error
+		ends     bool
 	}{
-		{"assignment", func(c *connectip.Conn) error { return c.AssignAddresses(nil) }},
-		{"route", func(c *connectip.Conn) error { return c.AdvertiseRoute(nil) }},
+		{"assignment", func(c *connectip.Conn) error { return c.AssignAddresses(nil) }, true},
+		{"route", func(c *connectip.Conn) error { return c.AdvertiseRoute(nil) }, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ready := make(chan *connectip.Conn, 1)
@@ -252,7 +256,7 @@ func TestH3WithdrawalEndsSession(t *testing.T) {
 			}))
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			s, err := masque.Dial(ctx, cfg, masque.TransportH3, "test-credential")
+			s, err := masque.Dial(ctx, cfg, masque.HTTPH3, "test-credential")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -264,8 +268,19 @@ func TestH3WithdrawalEndsSession(t *testing.T) {
 			if err := test.withdraw(<-ready); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.ReadPacket(make([]byte, masque.InnerMTU)); err == nil || !strings.Contains(err.Error(), "provider changed the tunnel") {
-				t.Fatalf("ReadPacket after withdrawal: %v", err)
+			if test.ends {
+				if _, err := s.ReadPacket(make([]byte, masque.InnerMTU)); !errors.Is(err, masque.ErrNoAssignment) {
+					t.Fatalf("ReadPacket after the assignment was withdrawn: %v, want NoAssignment", err)
+				}
+				return
+			}
+			for deadline := time.Now().Add(3 * time.Second); len(s.Network().Routes) != 0; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the withdrawn routes are still in the network: %v", s.Network())
+				}
+			}
+			if s.Network().Prefix != assigned {
+				t.Errorf("the update changed the prefix to %s", s.Network().Prefix)
 			}
 		})
 	}

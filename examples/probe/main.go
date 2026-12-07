@@ -55,9 +55,9 @@ func main() {
 	}
 	cfg, src := s.Masque, s.Credential
 
-	transports := []masque.Transport{masque.TransportH3, masque.TransportH2}
-	if t := masque.Transport(strings.ToLower(f.Transport)); t == masque.TransportH3 || t == masque.TransportH2 {
-		transports = []masque.Transport{t}
+	transports := []masque.HTTP{masque.HTTPH3, masque.HTTPH2}
+	if t := masque.HTTP(strings.ToLower(f.HTTP)); t == masque.HTTPH3 || t == masque.HTTPH2 {
+		transports = []masque.HTTP{t}
 	}
 
 	ok := true
@@ -92,7 +92,7 @@ func main() {
 	}
 }
 
-func probe(ctx context.Context, cfg masque.Config, t masque.Transport, cred string,
+func probe(ctx context.Context, cfg masque.Config, t masque.HTTP, cred string,
 	dst netip.Addr, count int, interval time.Duration) (int, error) {
 	sess, err := masque.Dial(ctx, cfg, t, cred)
 	if err != nil {
@@ -122,7 +122,7 @@ func probe(ctx context.Context, cfg masque.Config, t masque.Transport, cred stri
 		if err != nil {
 			return 0, err
 		}
-		if _, err := sess.WritePacket(pkt); err != nil {
+		if _, _, err := sess.WritePacket(pkt); err != nil {
 			return 0, fmt.Errorf("send: %w", err)
 		}
 		time.Sleep(interval)

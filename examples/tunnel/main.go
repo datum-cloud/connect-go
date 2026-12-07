@@ -41,10 +41,11 @@ import (
 
 // Exit codes besides 0 and the command's own status.
 const (
-	exitSetup    = 1 // the TUN or network setup failed
-	exitConfig   = 2 // bad flags or configuration
-	exitRevoked  = 3 // the credential stays refused
-	exitReplaced = 4 // another session took over the connector
+	exitSetup        = 1 // the TUN or network setup failed
+	exitConfig       = 2 // bad flags or configuration
+	exitRevoked      = 3 // the credential stays refused
+	exitReplaced     = 4 // another session took over the connector
+	exitIncompatible = 5 // the provider does not support the contract version
 )
 
 func main() {
@@ -143,6 +144,9 @@ func run() (exitCode int) {
 			case errors.Is(err, connect.ErrReplaced):
 				log.Error("stopped: another session took over the connector", "err", err)
 				return exitReplaced
+			case errors.Is(err, connect.ErrIncompatibleContract):
+				log.Error("stopped: the provider does not support this SDK's contract version", "version", connect.ContractVersion, "err", err)
+				return exitIncompatible
 			}
 			return code
 		case code := <-commandDone:

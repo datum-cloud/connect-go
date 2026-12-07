@@ -6,8 +6,6 @@ package masque
 
 import (
 	"encoding/binary"
-	"errors"
-	"io"
 	"net/netip"
 	"testing"
 )
@@ -85,47 +83,5 @@ func TestAllowedOutboundIPv6(t *testing.T) {
 				t.Error("allowed packet without an advertised route")
 			}
 		})
-	}
-}
-
-func TestH2ConfigurationChangesRequireReconnect(t *testing.T) {
-	s := &h2Session{haveAddr: make(chan struct{}), haveRt: make(chan struct{})}
-	prefixes := []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")}
-	routes := []ipRange{{
-		start: netip.MustParseAddr("2001:db8:2::"),
-		end:   netip.MustParseAddr("2001:db8:2::ffff"),
-	}}
-	for range 2 {
-		if err := s.acceptAssignment(prefixes); err != nil {
-			t.Fatalf("accept assignment: %v", err)
-		}
-		if err := s.acceptRoutes(routes); err != nil {
-			t.Fatalf("accept routes: %v", err)
-		}
-	}
-	if err := s.acceptAssignment(nil); !errors.Is(err, errNetworkChanged) {
-		t.Errorf("withdraw assignment: %v, want network changed", err)
-	}
-	if err := s.acceptRoutes(nil); !errors.Is(err, errNetworkChanged) {
-		t.Errorf("withdraw routes: %v, want network changed", err)
-	}
-	changed := routes[0]
-	changed.proto = 17
-	if err := s.acceptRoutes([]ipRange{changed}); !errors.Is(err, errNetworkChanged) {
-		t.Errorf("change route protocol: %v, want network changed", err)
-	}
-}
-
-func TestH2ReadPacketRejectsPartialAndClosedReads(t *testing.T) {
-	s := &h2Session{packets: make(chan []byte, 1), done: make(chan struct{})}
-	pkt := []byte{1, 2}
-	s.packets <- pkt
-	if n, err := s.ReadPacket(make([]byte, len(pkt)-1)); n != 0 || err != io.ErrShortBuffer {
-		t.Errorf("short read = %d, %v, want 0, short buffer", n, err)
-	}
-	s.packets <- pkt
-	s.fail(errNetworkChanged)
-	if n, err := s.ReadPacket(make([]byte, len(pkt))); n != 0 || !errors.Is(err, errNetworkChanged) {
-		t.Errorf("closed read = %d, %v, want 0, network changed", n, err)
 	}
 }

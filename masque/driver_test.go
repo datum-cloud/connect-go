@@ -29,7 +29,7 @@ func TestDriverNeedsBearerToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, cred := range []connect.Credential{connect.BearerToken(""), nil} {
-		if err := d.Run(t.Context(), nil, cred, nopReporter{}); err == nil {
+		if err := d.Run(t.Context(), nil, cred, "", nopReporter{}); err == nil {
 			t.Errorf("Run accepted credential %#v", cred)
 		}
 	}
