@@ -7,8 +7,10 @@ package masque
 import (
 	"errors"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -326,5 +328,82 @@ func TestH3RetryValidation(t *testing.T) {
 	}
 	if _, err := newDriver(Config{Authority: "192.0.2.10", VPC: "ns/net", HTTP: "h4"}); !errors.Is(err, connect.ErrInvalidConfig) {
 		t.Errorf("an unknown HTTP version: err = %v, want InvalidConfig", err)
+	}
+}
+
+// updatingSession is a fake session whose network the provider can change.
+type updatingSession struct {
+	*fakeSession
+	mu      sync.Mutex
+	network connect.Network
+	updates chan struct{}
+}
+
+func (s *updatingSession) Network() connect.Network {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.network
+}
+
+func (s *updatingSession) networkUpdates() <-chan struct{} { return s.updates }
+
+// change makes nw the session's network and signals the update.
+func (s *updatingSession) change(nw connect.Network) {
+	s.mu.Lock()
+	s.network = nw
+	s.mu.Unlock()
+	select {
+	case s.updates <- struct{}{}:
+	default:
+	}
+}
+
+// upHook is a reporter that runs hook during its first Up and records every
+// network it was told.
+type upHook struct {
+	*recorder
+	hook func()
+	once sync.Once
+	nmu  sync.Mutex
+	nets []connect.Network
+	got  chan connect.Network
+}
+
+func (r *upHook) Up(nw connect.Network, p connect.Path) {
+	r.nmu.Lock()
+	r.nets = append(r.nets, nw)
+	r.nmu.Unlock()
+	r.got <- nw
+	r.once.Do(r.hook)
+}
+
+// TestUpdateDuringTheFirstUpIsDelivered checks that the network the caller is
+// first told is the one later updates are compared with: a provider update
+// that lands while the first Up is being reported must still reach the
+// caller, without a reconnect.
+func TestUpdateDuringTheFirstUpIsDelivered(t *testing.T) {
+	a := connect.Network{Prefix: testPrefix, Address: testPrefix.Addr().Next(), MTU: InnerMTU}
+	b := a
+	b.Routes = []netip.Prefix{netip.MustParsePrefix("fd20::/32")}
+	sess := &updatingSession{fakeSession: newFakeSession(HTTPH3), network: a, updates: make(chan struct{}, 1)}
+	rep := &upHook{recorder: newRecorder(), got: make(chan connect.Network, 4)}
+	rep.hook = func() { sess.change(b) } // the provider updates after the first snapshot was read
+	s := &script{steps: []func(HTTP) (Session, error){returns(sess, nil)}}
+	d := newTestDriver(t, Config{}, s)
+	done := runDriver(t.Context(), d, newFakeDevice(), rep)
+
+	for i, want := range []connect.Network{a, b} {
+		select {
+		case got := <-rep.got:
+			if !sameNetwork(got, want) {
+				t.Fatalf("Up %d reported %v, want %v", i+1, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Up %d never came: the update was lost", i+1)
+		}
+	}
+	stillRunning(t, done, 50*time.Millisecond)
+	if s.count() != 1 {
+		t.Errorf("%d dials; the update must not reconnect", s.count())
 	}
 }

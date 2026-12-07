@@ -188,9 +188,10 @@ func (d *driver) Run(ctx context.Context, dev connect.Device, cred connect.Crede
 	}
 	path := connect.Path{Transport: string(sess.HTTP()), Fallback: fallback}
 	countDrops(sess, r)
-	r.Up(sess.Network(), path)
+	reported := sess.Network() // the one snapshot the caller is told; forward compares later updates with it
+	r.Up(reported, path)
 	moveBack := fallback && cfg.HTTP == HTTPAuto && cfg.H3Retry > 0
-	return d.forward(ctx, cfg, sess, path, pump, string(token), moveBack, r)
+	return d.forward(ctx, cfg, sess, reported, path, pump, string(token), moveBack, r)
 }
 
 // countDrops has s count the received packets it drops through r.
@@ -341,7 +342,7 @@ func endsRun(err error) bool {
 //
 // Each time the current session's network changes, forward reports Up again
 // with the session's network and path, so the caller can apply it.
-func (d *driver) forward(ctx context.Context, cfg Config, first Session, path connect.Path, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
+func (d *driver) forward(ctx context.Context, cfg Config, first Session, reported connect.Network, path connect.Path, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var cur atomic.Pointer[active]
 	cur.Store(&active{sess: first})
@@ -381,7 +382,6 @@ func (d *driver) forward(ctx context.Context, cfg Config, first Session, path co
 		missed    error // the last upgrade failed, at missedAt
 		missedAt  time.Time
 		updates   = networkUpdates(first) // signals each change of the current session's network
-		reported  = first.Network()       // what the caller was last told
 	)
 	defer func() {
 		if grace != nil {
