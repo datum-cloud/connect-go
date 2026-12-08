@@ -8,9 +8,11 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -361,24 +363,73 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// waitForSent waits until the client has counted want packets as sent. An
+// echo reply can reach the device before the goroutine that wrote the
+// request counts it, so a test samples PacketsOut through this rather than
+// straight after a ping.
+func waitForSent(t *testing.T, h *harness, want uint64) connect.Stats {
+	t.Helper()
+	var got connect.Stats
+	waitUntil(t, fmt.Sprintf("PacketsOut to reach %d", want), func() bool {
+		got = h.client.Stats()
+		return got.PacketsOut >= want
+	})
+	if got.PacketsOut != want {
+		t.Fatalf("PacketsOut = %d, want %d", got.PacketsOut, want)
+	}
+	return got
+}
+
 // TestPacketsOutsideTheRoutesAreDropped covers MASQUE-22 on both HTTP
 // versions: a packet to a destination outside the routes isn't sent, and
 // counts as dropped, not as sent.
 func TestPacketsOutsideTheRoutesAreDropped(t *testing.T) {
-	eachHTTP(t, masquetest.Options{}, func(t *testing.T, p *masquetest.Provider, cfg masque.Config) {
+	unrouted := netip.MustParseAddr("fd30::1")
+	var (
+		mu      sync.Mutex
+		reached []netip.Addr // the destination of each packet the provider received
+	)
+	opts := masquetest.Options{Handler: func(pkt []byte) [][]byte {
+		if len(pkt) >= 40 {
+			mu.Lock()
+			reached = append(reached, netip.AddrFrom16([16]byte(pkt[24:40])))
+			mu.Unlock()
+		}
+		return masquetest.EchoResponder(pkt)
+	}}
+	eachHTTP(t, opts, func(t *testing.T, p *masquetest.Provider, cfg masque.Config) {
+		mu.Lock()
+		reached = nil
+		mu.Unlock()
+
 		h := start(t, cfg, credential.Static(p.Token()))
 		up, _ := h.wait(t, 0, isState(connect.StateUp))
+		// The test device sends nothing but the test's own packets, so the
+		// first ping is the only packet sent so far.
 		h.ping(t, up.Network.Address, 1)
-		before := h.client.Stats()
+		before := waitForSent(t, h, 1)
 
-		h.dev.Send(masquetest.EchoRequest(up.Network.Address, netip.MustParseAddr("fd30::1"), 7, 2)) // no route
+		h.dev.Send(masquetest.EchoRequest(up.Network.Address, unrouted, 7, 2)) // no route
+		// The driver handles device packets in order, so once the drop is
+		// counted the client has finished with the unrouted packet.
 		waitUntil(t, "the unrouted packet to be dropped", func() bool { return h.client.Stats().Dropped == before.Dropped+1 })
 		if got := h.client.Stats(); got.PacketsOut != before.PacketsOut {
 			t.Errorf("PacketsOut %d -> %d: a dropped packet counted as sent", before.PacketsOut, got.PacketsOut)
 		}
+
 		h.ping(t, up.Network.Address, 3)
-		if got := h.client.Stats(); got.PacketsOut != before.PacketsOut+1 || got.Dropped != before.Dropped+1 {
-			t.Errorf("stats after a routed packet: %+v", got)
+		if got := waitForSent(t, h, before.PacketsOut+1); got.Dropped != before.Dropped+1 {
+			t.Errorf("Dropped %d -> %d after a routed packet, want %d", before.Dropped, got.Dropped, before.Dropped+1)
+		}
+		// The routed packet sent after the unrouted one has been answered,
+		// so the provider has handled everything the client sent.
+		mu.Lock()
+		defer mu.Unlock()
+		if slices.Contains(reached, unrouted) {
+			t.Errorf("the provider received the unrouted packet to %s: %v", unrouted, reached)
+		}
+		if n := len(reached); n != 2 {
+			t.Errorf("the provider received %d packets, want 2 (the routed pings): %v", n, reached)
 		}
 	})
 }
