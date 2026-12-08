@@ -85,14 +85,30 @@ tasks:
     desc: >-
       Run the test suite and report each SDK contract scenario in
       CONFORMANCE.md with its tests' results, in conformance-report.md.
-      Fails when any test fails or a mapped test doesn't run and pass
+      Fails when any test fails or a mapped test doesn't run and pass;
+      a pending scenario is reported without failing
+    cmds:
+      - task: conformance:report
+
+  conformance:release:
+    desc: >-
+      Like conformance, but fails unless every scenario in the pinned
+      contract is listed in CONFORMANCE.md, covered, and proven by tests
+      that all ran and passed. Names each scenario that blocks a release.
+      Run before tagging a release
+    cmds:
+      - task: conformance:report
+        vars: { REPORT_FLAGS: -release }
+
+  conformance:report:
+    internal: true
     # The report's exit status, not tee's.
     set: [pipefail]
     cmds:
       # Write the events to a file rather than piping them, so the report
       # still runs, and says what failed, when go test fails.
       - go test -race -count=1 -json ./... > conformance.out || true
-      - go run ./internal/conformance/cmd/report -revision "{{.REVISION}}" < conformance.out | tee conformance-report.md
+      - go run ./internal/conformance/cmd/report {{.REPORT_FLAGS}} -revision "{{.REVISION}}" < conformance.out | tee conformance-report.md
     vars:
       REVISION:
         sh: git rev-parse --short=12 HEAD 2>/dev/null || true

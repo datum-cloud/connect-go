@@ -78,7 +78,7 @@ func run() (exitCode int) {
 	}
 	log := s.Logger
 	s.Masque.AssignmentPolicy = &masque.AssignmentPolicy{AllowedPrefixes: policy.AllowedAddressPrefixes}
-	client, err := connect.New(connect.Config{MASQUE: s.Masque, Credential: s.Credential, Logger: log})
+	client, err := connect.New(connect.Config{MASQUE: s.Masque, Credential: taggedSource{s.Credential}, Logger: log})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
 		return exitConfig
@@ -172,7 +172,7 @@ func run() (exitCode int) {
 				}
 			case connect.StateDown:
 				if commandStarted {
-					log.Warn("tunnel down, stopping command", "err", ev.Err)
+					log.Warn("tunnel down, stopping command", "err", downText(ev.Err))
 					stopTunnel()
 					return exitSetup
 				}
@@ -185,10 +185,42 @@ func run() (exitCode int) {
 					}
 					configuredNetwork = connect.Network{}
 				}
-				log.Warn("tunnel down, reconnecting", "err", ev.Err)
+				log.Warn("tunnel down, reconnecting", "err", downText(ev.Err))
 			}
 		}
 	}
+}
+
+// sourceFailure marks an error from the credential source, so downText can
+// tell it apart from other reasons the tunnel went down.
+type sourceFailure struct{ err error }
+
+func (e *sourceFailure) Error() string { return e.err.Error() }
+func (e *sourceFailure) Unwrap() error { return e.err }
+
+// taggedSource wraps the configured credential source's errors in
+// sourceFailure.
+type taggedSource struct{ src connect.CredentialSource }
+
+func (t taggedSource) Credential(ctx context.Context) (connect.Credential, error) {
+	cred, err := t.src.Credential(ctx)
+	if err != nil {
+		return nil, &sourceFailure{err: err}
+	}
+	return cred, nil
+}
+
+// downText is a Down event's error as this example logs it. A Down error
+// can carry the credential source's error, whose text may hold credential
+// material, so a source failure is logged without that text.
+func downText(err error) string {
+	if err == nil {
+		return ""
+	}
+	if _, ok := errors.AsType[*sourceFailure](err); ok {
+		return "the credential source failed (error withheld from the log)"
+	}
+	return err.Error()
 }
 
 func runCommand(ctx context.Context, argv []string) int {

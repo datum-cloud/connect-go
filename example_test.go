@@ -51,32 +51,73 @@ func ExampleClient() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	runDone := make(chan struct{})
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		var configured connect.Network
-		for ev := range client.Events() {
+		// Run sends no event when ctx ends, and a terminal event is not Down,
+		// so clear what is still configured once Run has returned.
+		defer func() {
+			if configured.Address.IsValid() {
+				if err := netconfig.Clear(name, configured); err != nil {
+					log.Print(err)
+				}
+			}
+		}()
+		// handle applies or clears the network for one event. It returns false
+		// when that fails, after cancelling ctx to stop Run.
+		handle := func(ev connect.Event) bool {
 			switch ev.State {
 			case connect.StateUp, connect.StateFallback:
 				if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 					log.Print(err)
 					cancel()
-					return
+					return false
 				}
 				configured = ev.Network
 			case connect.StateDown:
 				if configured.Address.IsValid() {
-					if err := netconfig.Clear(name, configured); err != nil {
+					nw := configured
+					configured = connect.Network{}
+					if err := netconfig.Clear(name, nw); err != nil {
 						log.Print(err)
 						cancel()
-						return
+						return false
 					}
-					configured = connect.Network{}
 				}
 				log.Printf("reconnecting: %v", ev.Err)
+			}
+			return true
+		}
+		for {
+			select {
+			case ev := <-client.Events():
+				if !handle(ev) {
+					return
+				}
+			case <-runDone:
+				// Run has returned and sends nothing more. Take the events it
+				// sent before it returned, such as a terminal Replaced.
+				for {
+					select {
+					case ev := <-client.Events():
+						if !handle(ev) {
+							return
+						}
+					default:
+						return
+					}
+				}
 			}
 		}
 	}()
 
 	err = client.Run(ctx, dev)
+	// Events is never closed, so tell the reader that Run has returned and
+	// wait for it, whether ctx ended or Run stopped on a terminal error.
+	close(runDone)
+	<-readerDone
 	switch {
 	case errors.Is(err, connect.ErrRevoked):
 		log.Fatal("sign in again: ", err)

@@ -27,3 +27,13 @@ func ShortenH3Timing(keepAlive, idle time.Duration) (restore func()) {
 	h3Timing.keepAlive, h3Timing.idle = keepAlive, idle
 	return func() { h3Timing = old }
 }
+
+// LengthenReleaseWait sets how long stopping a device reader waits for an
+// interrupted Read to return, for the tests in package masque_test, and
+// returns the function that restores it. Tests that call it must not run
+// in parallel with tests that run clients.
+func LengthenReleaseWait(d time.Duration) (restore func()) {
+	old := releaseWait
+	releaseWait = d
+	return func() { releaseWait = old }
+}

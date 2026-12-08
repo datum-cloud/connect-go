@@ -17,9 +17,15 @@ This repository contains only the library. It builds no binaries; applications s
 
 ## Install
 
+The module is published at `go.datum.net/connect-go` and resolves through the public Go module proxy, so no `replace` directive or local copy is needed. No release is tagged yet, so install the latest commit on `main`:
+
 ```sh
-go get go.datum.net/connect-go
+go get go.datum.net/connect-go@main
 ```
+
+Go records it as an untagged pseudo-version, such as `v0.0.0-20261208142858-81321a3e1efb`, that pins that commit. Until the first release, `@latest` and a plain `go get go.datum.net/connect-go` resolve to the same pseudo-version. Once the first release is tagged, `go get go.datum.net/connect-go@latest` gets the newest tagged release instead.
+
+The SDK's release version and the SDK contract version it speaks are separate numbers. The release version is the module's Git tag, or the pseudo-version above, and tracks the Go API. The contract version is the wire behavior the client agrees on with a provider, sent as `Galactic-Contract-Version` and reported by `connect.ContractVersion`. This version of the SDK speaks contract 0.2.
 
 The module needs Go 1.27.4 or later. Its root package is named `connect`, so the import path ends in `connect-go` but code refers to `connect`:
 
@@ -34,13 +40,6 @@ import (
 	"go.datum.net/connect-go/tun"
 )
 ```
-
-> [!NOTE]
-> `go.datum.net/connect-go` doesn't resolve yet: the vanity import path needs an entry in `datum-cloud/go-imports`, and the source isn't published. Until then, put a copy of the source in a `connect-go` directory next to your module and point at it:
->
-> ```sh
-> go mod edit -replace go.datum.net/connect-go=../connect-go
-> ```
 
 ## Use it
 
@@ -75,23 +74,60 @@ policy := netconfig.RoutePolicy{
 
 ctx, cancel := context.WithCancel(ctx)
 defer cancel()
+runDone := make(chan struct{})
+readerDone := make(chan struct{})
 go func() {
+	defer close(readerDone)
 	var configured connect.Network
-	for ev := range client.Events() {
+	// Run sends no event when ctx ends, and a terminal event is not Down,
+	// so clear what is still configured once Run has returned.
+	defer func() {
+		if configured.Address.IsValid() {
+			if err := netconfig.Clear(name, configured); err != nil {
+				log.Print(err)
+			}
+		}
+	}()
+	// handle applies or clears the network for one event. It returns false
+	// when that fails, after cancelling ctx to stop Run.
+	handle := func(ev connect.Event) bool {
 		switch ev.State {
 		case connect.StateUp, connect.StateFallback:
 			if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 				cancel()
-				return
+				return false
 			}
 			configured = ev.Network
 		case connect.StateDown:
 			if configured.Address.IsValid() {
-				if err := netconfig.Clear(name, configured); err != nil {
+				nw := configured
+				configured = connect.Network{}
+				if err := netconfig.Clear(name, nw); err != nil {
 					cancel()
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for {
+		select {
+		case ev := <-client.Events():
+			if !handle(ev) {
+				return
+			}
+		case <-runDone:
+			// Run has returned and sends nothing more. Take the events it
+			// sent before it returned, such as a terminal Replaced.
+			for {
+				select {
+				case ev := <-client.Events():
+					if !handle(ev) {
+						return
+					}
+				default:
 					return
 				}
-				configured = connect.Network{}
 			}
 		}
 	}
@@ -101,9 +137,13 @@ go func() {
 // connect.ErrReplaced or connect.ErrIncompatibleContract when the tunnel
 // can't continue.
 err = client.Run(ctx, dev)
+// Events is never closed, so tell the reader that Run has returned and
+// wait for it, whether ctx ended or Run stopped on a terminal error.
+close(runDone)
+<-readerDone
 ```
 
-Set the allowed assignment and route prefixes from trusted local configuration to match your VPC. Configure the MASQUE driver to check the provider's assigned prefix before it forwards packets. Use `netconfig.ApplyWithPolicy` to apply the network and `netconfig.Clear` to remove it when the tunnel goes down. `netconfig.Apply` configures a locally trusted address with an empty route list.
+Set the allowed assignment and route prefixes from trusted local configuration to match your VPC. Configure the MASQUE driver to check the provider's assigned prefix before it forwards packets. Use `netconfig.ApplyWithPolicy` to apply the network and `netconfig.Clear` to remove it when the tunnel goes down. Clear it again after `Run` returns: `Run` sends no event when the caller cancels `ctx`, and a terminal error ends with a `revoked`, `replaced` or `incompatible` event rather than `down`. `netconfig.Apply` configures a locally trusted address with an empty route list.
 
 When upgrading a persistent TUN interface, recreate it or remove routes installed by the previous SDK before applying the policy. The SDK preserves unmarked routes.
 
@@ -152,7 +192,9 @@ The client always uses TLS 1.3 or later and verifies the provider's certificate,
 
 ## Develop
 
-Run `task ci` before sending a change. `task conformance` reports each SDK contract scenario with its tests' results. It checks formatting, vets and cross-builds for Linux, macOS and Windows, runs the tests with the race detector and coverage, and runs `govulncheck`. `task test:privileged` runs the tests that need root to create TUN devices. `task --list` shows the rest, including the `example:probe` and `example:tunnel` runs against a provider configured in `.env` (see [.env.example](.env.example)).
+Run `task ci` before sending a change. `task conformance` reports each SDK contract scenario with its tests' results. `task conformance:release` fails unless every scenario is covered and passing, for a release that claims full conformance. It checks formatting, vets and cross-builds for Linux, macOS and Windows, runs the tests with the race detector and coverage, and runs `govulncheck`. `task test:privileged` runs the tests that need root to create TUN devices. `task --list` shows the rest, including the `example:probe` and `example:tunnel` runs against a provider configured in `.env` (see [.env.example](.env.example)).
+
+[RELEASING.md](RELEASING.md) describes how a maintainer checks a commit and tags a release.
 
 ## License
 

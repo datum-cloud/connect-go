@@ -93,7 +93,8 @@ type Config struct {
 	// DefaultBackoff's.
 	Backoff Backoff
 	// Logger receives the client's logs, the tunnel's included. Nil means
-	// slog.Default.
+	// slog.Default. An error from the credential source is logged without
+	// its text, which only the Down event carries.
 	Logger *slog.Logger
 }
 
@@ -292,12 +293,30 @@ func (c *Client) setStateLocked(s State, nw Network) {
 func (c *Client) credential(ctx context.Context) (Credential, error) {
 	cred, err := c.cfg.Credential.Credential(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("connect: credential: %w", err)
+		return nil, &sourceError{err: err}
 	}
 	if cred == nil {
 		return nil, errors.New("connect: credential: the source returned no credential and no error")
 	}
 	return cred, nil
+}
+
+// sourceError is an error the credential source returned. The caller gets
+// it whole, in the Down event, and errors.Is and errors.As reach the
+// source's error through it. The client's logs carry only logText, because
+// a source's diagnostic can hold credential material.
+type sourceError struct{ err error }
+
+func (e *sourceError) Error() string { return "connect: credential: " + e.err.Error() }
+func (e *sourceError) Unwrap() error { return e.err }
+
+// logText is the error as the client logs it: the source's text replaced
+// by a note that it was withheld.
+func logText(err error) string {
+	if _, ok := errors.AsType[*sourceError](err); ok {
+		return "connect: credential: the credential source failed (its error is in the Down event, not the log)"
+	}
+	return err.Error()
 }
 
 // Run keeps the tunnel up, forwarding packets between it and dev, until ctx
@@ -323,12 +342,13 @@ func (c *Client) credential(ctx context.Context) (Credential, error) {
 // without ending Run.
 //
 // Run reads dev from one goroutine that lasts across reconnects, so a
-// packet read during a reconnect reaches the next tunnel. When Run returns
-// it stops that reader and leaves dev open: closing the device is the
-// caller's, after Run has returned. A device Read can't be interrupted, so
-// the stopped reader exits only once its current Read returns, and the
-// packets that Read returns are dropped. Calling Run again on a device
-// that stays open can therefore lose the first batch the host sends.
+// packet read during a reconnect reaches the next tunnel. Before Run
+// returns it stops that reader and leaves dev open: closing the device is
+// the caller's, after Run has returned. For a device whose Read can be
+// ended, as [Device] lists, the reader has stopped reading by the time Run
+// returns, so dev can be passed to the next Run without losing a packet.
+// Any other device's reader exits only once its current Read returns, and
+// drops the packets that Read returns.
 func (c *Client) Run(ctx context.Context, dev Device) error {
 	defer c.driver.Release()
 	defer c.setIdle()
@@ -499,7 +519,7 @@ func (c *Client) clearNetworkChanged() {
 // returns false when ctx ended during the wait.
 func (c *Client) down(ctx context.Context, err error, wait *time.Duration) bool {
 	d := c.retryWait(err, *wait)
-	c.log.Warn("tunnel down", "err", err, "retry_in", d)
+	c.log.Warn("tunnel down", "err", logText(err), "retry_in", d)
 	c.emit(Event{State: StateDown, Err: err})
 	return c.sleepFor(ctx, wait, d)
 }
