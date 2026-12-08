@@ -51,9 +51,17 @@ func ExampleClient() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		var configured connect.Network
-		for ev := range client.Events() {
+		for {
+			var ev connect.Event
+			select {
+			case <-ctx.Done(): // Run has returned, or is about to
+				return
+			case ev = <-client.Events():
+			}
 			switch ev.State {
 			case connect.StateUp, connect.StateFallback:
 				if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
@@ -77,6 +85,10 @@ func ExampleClient() {
 	}()
 
 	err = client.Run(ctx, dev)
+	// Events is never closed, so stop the reader and wait for it, whether
+	// Run returned because ctx ended or because of a terminal error.
+	cancel()
+	<-readerDone
 	switch {
 	case errors.Is(err, connect.ErrRevoked):
 		log.Fatal("sign in again: ", err)

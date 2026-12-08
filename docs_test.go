@@ -26,6 +26,57 @@ var forbiddenDoc = regexp.MustCompile(`WireGuard|IPsec|(?i:key ?pair)|X\.509 cli
 // bearer token, and the pluggable driver the client no longer takes.
 var forbiddenName = regexp.MustCompile(`(?i)wireguard|ipsec|keypair|^Certificate$|^Driver$|^Reporter$`)
 
+// exampleReaderCode returns the lines of src from the line that starts
+// with "readerDone :=" through the line "<-readerDone": the event reader
+// and its shutdown. It drops blank lines, comments and log calls, which
+// the README leaves out of its copy, and leading whitespace.
+func exampleReaderCode(t *testing.T, where, src string) []string {
+	t.Helper()
+	var out []string
+	in := false
+	for _, line := range strings.Split(src, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "readerDone :=") {
+			in = true
+		}
+		if !in {
+			continue
+		}
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		if line == "" || strings.HasPrefix(line, "log.") {
+			continue
+		}
+		out = append(out, line)
+		if line == "<-readerDone" {
+			return out
+		}
+	}
+	t.Fatalf("%s: no event reader from readerDone := through <-readerDone", where)
+	return nil
+}
+
+// TestREADMEEventReaderMatchesExampleClient checks that the README's event
+// reader and its shutdown match the compiled ExampleClient, so the README
+// can't drift back to a reader that outlives Run.
+func TestREADMEEventReaderMatchesExampleClient(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	example, err := os.ReadFile("example_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := exampleReaderCode(t, "README.md", string(readme))
+	want := exampleReaderCode(t, "example_test.go", string(example))
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("README event reader differs from ExampleClient\nREADME:\n%s\n\nExampleClient:\n%s",
+			strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 // TestPublicDocsMASQUEBearerOnly reads the documentation and exported names
 // of the packages an application uses and checks that they offer a bearer
 // token as the only credential and MASQUE as the only protocol.
