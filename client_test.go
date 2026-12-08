@@ -469,6 +469,45 @@ func TestStateAndNetworkFollowTransitions(t *testing.T) {
 	}
 }
 
+// TestEventRoutesAreTheReaders checks that the routes of an up event are a
+// copy: changing them changes neither the network the driver reported, which
+// it keeps to compare updates with, nor what Network reports.
+func TestEventRoutesAreTheReaders(t *testing.T) {
+	reported := testNetwork
+	reported.Routes = slices.Clone(testNetwork.Routes)
+	upped := make(chan struct{})
+	release := make(chan struct{})
+	d := &fakeDriver{steps: []step{func(ctx context.Context, _ Credential, r core.Reporter) error {
+		r.Up(reported, Path{Transport: "h3"})
+		close(upped)
+		<-release
+		// The driver reads its copy again, as the MASQUE driver does when
+		// it compares an update with what it reported.
+		if !slices.Equal(reported.Routes, testNetwork.Routes) {
+			t.Errorf("the driver's routes = %v after the reader changed the event's; want %v", reported.Routes, testNetwork.Routes)
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}}}
+	c := newTestClient(t, d, &seqSource{creds: []Credential{BearerToken("t")}})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := run(ctx, c)
+	defer func() {
+		cancel()
+		if err := waitDone(t, done); err != nil {
+			t.Errorf("Run = %v", err)
+		}
+	}()
+
+	<-upped
+	up := waitState(t, c, StateUp)
+	up.Network.Routes[0] = netip.MustParsePrefix("::/0")
+	close(release)
+	if nw, _ := c.Network(); !slices.Equal(nw.Routes, testNetwork.Routes) {
+		t.Errorf("Network routes = %v after the reader changed the event's; want %v", nw.Routes, testNetwork.Routes)
+	}
+}
+
 func TestTerminalStateSticksAfterRun(t *testing.T) {
 	d := &fakeDriver{steps: []step{func(context.Context, Credential, core.Reporter) error { return ErrReplaced }}}
 	c := newTestClient(t, d, &seqSource{creds: []Credential{BearerToken("t")}})

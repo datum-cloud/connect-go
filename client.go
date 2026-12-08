@@ -93,7 +93,8 @@ type Config struct {
 	// DefaultBackoff's.
 	Backoff Backoff
 	// Logger receives the client's logs, the tunnel's included. Nil means
-	// slog.Default.
+	// slog.Default. An error from the credential source is logged without
+	// its text, which only the Down event carries.
 	Logger *slog.Logger
 }
 
@@ -203,9 +204,14 @@ func (c *Client) Network() (Network, bool) {
 	if c.state != StateUp && c.state != StateFallback {
 		return Network{}, false
 	}
-	nw := c.network
+	return cloneNetwork(c.network), true
+}
+
+// cloneNetwork returns nw with its own copy of Routes, so the copy and nw
+// can be changed independently.
+func cloneNetwork(nw Network) Network {
 	nw.Routes = slices.Clone(nw.Routes)
-	return nw, true
+	return nw
 }
 
 // NetworkChanged tells the Client that the host's network changed, for
@@ -241,7 +247,9 @@ func (c *Client) Stats() Stats {
 
 // emit records ev as the current state and delivers it. When the buffer
 // is full it discards the oldest buffered event, so the newest one is
-// never lost and the sender never blocks.
+// never lost and the sender never blocks. The state keeps its own copy of
+// ev's routes, so a reader that changes the event's routes doesn't change
+// what [Client.Network] reports.
 func (c *Client) emit(ev Event) {
 	c.emu.Lock()
 	defer c.emu.Unlock()
@@ -274,7 +282,7 @@ func (c *Client) setIdle() {
 func (c *Client) setStateLocked(s State, nw Network) {
 	c.state = s
 	if s == StateUp || s == StateFallback {
-		c.network = nw
+		c.network = cloneNetwork(nw)
 	} else {
 		c.network = Network{}
 	}
@@ -285,12 +293,30 @@ func (c *Client) setStateLocked(s State, nw Network) {
 func (c *Client) credential(ctx context.Context) (Credential, error) {
 	cred, err := c.cfg.Credential.Credential(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("connect: credential: %w", err)
+		return nil, &sourceError{err: err}
 	}
 	if cred == nil {
 		return nil, errors.New("connect: credential: the source returned no credential and no error")
 	}
 	return cred, nil
+}
+
+// sourceError is an error the credential source returned. The caller gets
+// it whole, in the Down event, and errors.Is and errors.As reach the
+// source's error through it. The client's logs carry only logText, because
+// a source's diagnostic can hold credential material.
+type sourceError struct{ err error }
+
+func (e *sourceError) Error() string { return "connect: credential: " + e.err.Error() }
+func (e *sourceError) Unwrap() error { return e.err }
+
+// logText is the error as the client logs it: the source's text replaced
+// by a note that it was withheld.
+func logText(err error) string {
+	if _, ok := errors.AsType[*sourceError](err); ok {
+		return "connect: credential: the credential source failed (its error is in the Down event, not the log)"
+	}
+	return err.Error()
 }
 
 // Run keeps the tunnel up, forwarding packets between it and dev, until ctx
@@ -492,7 +518,7 @@ func (c *Client) clearNetworkChanged() {
 // returns false when ctx ended during the wait.
 func (c *Client) down(ctx context.Context, err error, wait *time.Duration) bool {
 	d := c.retryWait(err, *wait)
-	c.log.Warn("tunnel down", "err", err, "retry_in", d)
+	c.log.Warn("tunnel down", "err", logText(err), "retry_in", d)
 	c.emit(Event{State: StateDown, Err: err})
 	return c.sleepFor(ctx, wait, d)
 }
@@ -585,8 +611,10 @@ func (r *reporter) Up(nw Network, path Path) {
 	}
 	r.c.log.Info("tunnel up", "transport", path.Transport, "fallback", path.Fallback, "network", nw.String())
 	// Emitting under mu orders this event before end, so no Up follows
-	// the Down that reports this run's end.
-	r.c.emit(Event{State: state, Network: nw, Path: path})
+	// the Down that reports this run's end. The event gets its own copy of
+	// the routes: the driver keeps nw to compare later updates with, and a
+	// reader that changes the event's routes must not change that copy.
+	r.c.emit(Event{State: state, Network: cloneNetwork(nw), Path: path})
 }
 
 func (r *reporter) Sent(n int) {
