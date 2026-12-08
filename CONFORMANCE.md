@@ -51,9 +51,10 @@ events to `conformance.out`.
 
 The [Release workflow](.github/workflows/release.yaml) calls
 `task conformance:release`, so that task name is the stable entry point. It
-attaches the report to the GitHub release; see [RELEASING.md](RELEASING.md). To check events you already have, pass `-release` to the reporter
-directly; it exits 0 when the release check passes, 1 when it doesn't, and 2
-when it can't produce a report:
+attaches the report to the GitHub release; see [RELEASING.md](RELEASING.md).
+To check events you already have, pass `-release` to the reporter directly;
+it exits 0 when the release check passes, 1 when it doesn't, and 2 when it
+can't produce a report:
 
 ```sh
 go test -race -count=1 -json ./... > conformance.out

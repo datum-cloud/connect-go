@@ -82,6 +82,15 @@ Nothing is published unless every step before GoReleaser passed.
 
 - **Checks still running or missing.** Wait for the push checks on `main`
   to finish, then re-run the failed jobs of the Release workflow.
+- **The commit has no check runs at all.** Only a push to `main` runs the
+  checks on a merge commit, so a commit that never had a push run of its
+  own has none. Delete the tag and tag a commit whose check runs passed.
+  If the commit is the head of `main`, you can instead run the CI and
+  Conformance workflows on `main` from the Actions tab (both accept a
+  manual run), wait for them to pass, and re-run the Release workflow.
+- **The commit predates the release workflow.** The gate needs the
+  `GoReleaser snapshot` check, which runs only on commits that contain the
+  GoReleaser configuration. Tag a commit that contains it.
 - **A check or the conformance check failed.** The commit can't be
   released. Delete the tag (`git push origin :refs/tags/v0.1.0`), fix the
   problem on `main` and tag the new commit. Go's module proxy may already

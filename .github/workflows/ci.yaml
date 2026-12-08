@@ -9,8 +9,12 @@ on:
 permissions:
   contents: read
 
+# A pull request's runs share a group, so a new push cancels the older
+# run. A push to main is grouped by commit instead: GitHub keeps only one
+# pending run per group, and every main commit needs its own checks for the
+# Release workflow to tag it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
