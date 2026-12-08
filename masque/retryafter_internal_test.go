@@ -30,6 +30,8 @@ func TestParseRetryAfter(t *testing.T) {
 		{"30s", 0},
 		{"soon", 0},
 		{"99999999999999999999999", math.MaxInt64},
+		{"99999999999999999999999x", 0}, // overflows before the bad byte
+		{"99999999999999999999999 1", 0},
 		{"9223372037", math.MaxInt64}, // seconds that overflow a Duration
 	}
 	for _, tt := range tests {

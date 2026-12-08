@@ -130,6 +130,11 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 		return 0
 	}
 	if v[0] >= '0' && v[0] <= '9' {
+		// ParseUint can report an overflow before it reaches a bad byte,
+		// so check every byte is a digit first.
+		if strings.IndexFunc(v, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			return 0
+		}
 		n, err := strconv.ParseUint(v, 10, 64)
 		if errors.Is(err, strconv.ErrRange) {
 			return math.MaxInt64 // digits only, more seconds than a Duration holds
