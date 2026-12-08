@@ -334,6 +334,39 @@ func TestNetworkUpdatesReachTheCaller(t *testing.T) {
 	})
 }
 
+// TestEventRoutesDoNotAliasTheClient checks that the routes of an up event
+// belong to the reader: changing them changes neither what Client.Network
+// reports nor the network the transport compares provider updates with, so
+// a later update to exactly those routes is still reported as a change.
+func TestEventRoutesDoNotAliasTheClient(t *testing.T) {
+	eachHTTP(t, masquetest.Options{}, func(t *testing.T, p *masquetest.Provider, cfg masque.Config) {
+		h := start(t, cfg, credential.Static(p.Token()))
+		up, next := h.wait(t, 0, isState(connect.StateUp))
+		if !slices.Equal(up.Network.Routes, masquetest.DefaultRoutes) {
+			t.Fatalf("up routes = %v, want %v", up.Network.Routes, masquetest.DefaultRoutes)
+		}
+
+		changed := netip.MustParsePrefix("fd30::/48")
+		up.Network.Routes[0] = changed
+		if nw, ok := h.client.Network(); !ok || !slices.Equal(nw.Routes, masquetest.DefaultRoutes) {
+			t.Errorf("Network() = %v, %v after the event's routes changed; want the assigned routes %v", nw, ok, masquetest.DefaultRoutes)
+		}
+
+		// The provider now advertises the routes the reader wrote into the
+		// event. That is a change from what was assigned, so it is reported.
+		if err := p.Advertise([]netip.Prefix{changed}); err != nil {
+			t.Fatal(err)
+		}
+		ev, _ := h.wait(t, next, isState(connect.StateUp))
+		if !slices.Equal(ev.Network.Routes, []netip.Prefix{changed}) {
+			t.Errorf("update routes = %v, want [%s]", ev.Network.Routes, changed)
+		}
+		if nw, _ := h.client.Network(); !slices.Equal(nw.Routes, []netip.Prefix{changed}) {
+			t.Errorf("Network() = %v after the update, want routes [%s]", nw, changed)
+		}
+	})
+}
+
 // waitReply waits for the echo reply with sequence number seq.
 func (h *harness) waitReply(t *testing.T, seq int) {
 	t.Helper()

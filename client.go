@@ -203,9 +203,14 @@ func (c *Client) Network() (Network, bool) {
 	if c.state != StateUp && c.state != StateFallback {
 		return Network{}, false
 	}
-	nw := c.network
+	return cloneNetwork(c.network), true
+}
+
+// cloneNetwork returns nw with its own copy of Routes, so the copy and nw
+// can be changed independently.
+func cloneNetwork(nw Network) Network {
 	nw.Routes = slices.Clone(nw.Routes)
-	return nw, true
+	return nw
 }
 
 // NetworkChanged tells the Client that the host's network changed, for
@@ -241,7 +246,9 @@ func (c *Client) Stats() Stats {
 
 // emit records ev as the current state and delivers it. When the buffer
 // is full it discards the oldest buffered event, so the newest one is
-// never lost and the sender never blocks.
+// never lost and the sender never blocks. The state keeps its own copy of
+// ev's routes, so a reader that changes the event's routes doesn't change
+// what [Client.Network] reports.
 func (c *Client) emit(ev Event) {
 	c.emu.Lock()
 	defer c.emu.Unlock()
@@ -274,7 +281,7 @@ func (c *Client) setIdle() {
 func (c *Client) setStateLocked(s State, nw Network) {
 	c.state = s
 	if s == StateUp || s == StateFallback {
-		c.network = nw
+		c.network = cloneNetwork(nw)
 	} else {
 		c.network = Network{}
 	}
@@ -585,8 +592,10 @@ func (r *reporter) Up(nw Network, path Path) {
 	}
 	r.c.log.Info("tunnel up", "transport", path.Transport, "fallback", path.Fallback, "network", nw.String())
 	// Emitting under mu orders this event before end, so no Up follows
-	// the Down that reports this run's end.
-	r.c.emit(Event{State: state, Network: nw, Path: path})
+	// the Down that reports this run's end. The event gets its own copy of
+	// the routes: the driver keeps nw to compare later updates with, and a
+	// reader that changes the event's routes must not change that copy.
+	r.c.emit(Event{State: state, Network: cloneNetwork(nw), Path: path})
 }
 
 func (r *reporter) Sent(n int) {
