@@ -30,6 +30,35 @@ pull request and push to `main`, writes the result to the run's summary, and
 checks that the documents under `internal/conformance/testdata` are the
 contract's documents at the pinned revision.
 
+`task conformance` shows partial progress: a pending scenario appears in the
+report but doesn't fail it. A release that claims full conformance runs the
+release check instead:
+
+```sh
+task conformance:release
+```
+
+It runs the same suite and fails unless every scenario in the pinned
+contract appears here once, is covered, and is proven by tests that all ran
+and passed. A pending scenario, a scenario missing from this file, or a
+mapped test that failed, was skipped, didn't run or doesn't exist makes it
+exit non-zero. So does a mapped test that passed while one of its subtests,
+such as its HTTP/3 run, was skipped or failed. `task conformance` notes such
+a subtest in the report without failing. The report's heading reads `(release)`, and its Release
+blockers section names each scenario that blocks the release and why. Both
+tasks write the report to `conformance-report.md` and the `go test -json`
+events to `conformance.out`.
+
+Release automation calls `task conformance:release`, so that task name is
+the stable entry point. To check events you already have, pass `-release` to the reporter
+directly; it exits 0 when the release check passes, 1 when it doesn't, and 2
+when it can't produce a report:
+
+```sh
+go test -race -count=1 -json ./... > conformance.out
+go run ./internal/conformance/cmd/report -release < conformance.out
+```
+
 `TestMatrix` in `internal/conformance`, part of `task test`, checks this file
 against those copies: every scenario ID in the contract's documents appears
 here exactly once with the documents' wording, every covered scenario names at

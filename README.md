@@ -152,7 +152,7 @@ The client always uses TLS 1.3 or later and verifies the provider's certificate,
 
 ## Develop
 
-Run `task ci` before sending a change. `task conformance` reports each SDK contract scenario with its tests' results. It checks formatting, vets and cross-builds for Linux, macOS and Windows, runs the tests with the race detector and coverage, and runs `govulncheck`. `task test:privileged` runs the tests that need root to create TUN devices. `task --list` shows the rest, including the `example:probe` and `example:tunnel` runs against a provider configured in `.env` (see [.env.example](.env.example)).
+Run `task ci` before sending a change. `task conformance` reports each SDK contract scenario with its tests' results. `task conformance:release` fails unless every scenario is covered and passing, for a release that claims full conformance. It checks formatting, vets and cross-builds for Linux, macOS and Windows, runs the tests with the race detector and coverage, and runs `govulncheck`. `task test:privileged` runs the tests that need root to create TUN devices. `task --list` shows the rest, including the `example:probe` and `example:tunnel` runs against a provider configured in `.env` (see [.env.example](.env.example)).
 
 ## License
 
