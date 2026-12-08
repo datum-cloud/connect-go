@@ -181,6 +181,9 @@ func (f *fakeKernel) routeAdd(r *netlink.Route) error {
 	if err := f.mutate(); err != nil {
 		return err
 	}
+	if r.LinkIndex == fakeIndex && !f.up {
+		return unix.ENETDOWN // the kernel refuses routes on a down link
+	}
 	if f.routeIndex(r) >= 0 {
 		return unix.EEXIST
 	}
@@ -259,6 +262,19 @@ func fresh(t *testing.T) *fakeKernel {
 	}
 }
 
+// downWithAddrs is a down interface with IPv6 enabled that already holds
+// addresses: a link-local one and an earlier global one.
+func downWithAddrs(t *testing.T) *fakeKernel {
+	return &fakeKernel{
+		mtu: 1500,
+		addrs: []netlink.Addr{
+			{IPNet: ipNetOf(t, "fe80::1234/64"), Flags: unix.IFA_F_NODAD, Scope: unix.RT_SCOPE_LINK},
+			{IPNet: ipNetOf(t, "2001:db8:9::1/64"), Scope: unix.RT_SCOPE_UNIVERSE},
+		},
+		routes: []netlink.Route{fakeRoute(t, "2001:db8:5::/48", fakeIndex+1, unix.RTPROT_STATIC, "")},
+	}
+}
+
 // applied is an interface carrying netA, up, with configuration Apply
 // does not own: a link-local address, a static route on the interface and
 // a route on another link.
@@ -291,6 +307,8 @@ func TestApplyRollsBack(t *testing.T) {
 	}{
 		// IPv6, MTU, address, link up and two route adds.
 		{"fresh interface", fresh, netA, 6},
+		// MTU, address, link up, two route adds and the earlier address.
+		{"down with addresses", downWithAddrs, netA, 6},
 		// MTU, address, the kept route's delete and add, the new route, the
 		// stale route and the stale address.
 		{"replace network", applied, netB, 7},

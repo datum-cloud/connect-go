@@ -140,13 +140,25 @@ func apply(ifname string, nw connect.Network) (err error) {
 			return nil
 		})
 	}
-	// A link that starts down holds no IPv6 routes or addresses, so setting it
-	// down again during rollback loses nothing it held.
 	if link.Attrs().Flags&net.FlagUp == 0 {
 		if err := ops.linkSetUp(link); err != nil {
 			return fmt.Errorf("netconfig: link up: %w", err)
 		}
-		undo.add("set link up", func() error { return ops.linkSetDown(link) })
+		// A down link holds no routes, since the kernel refuses them, but it
+		// can hold IPv6 addresses. Setting it down again removes them unless
+		// keep_addr_on_down is set, so put back the ones it started with.
+		undo.add("set link up", func() error {
+			if err := ops.linkSetDown(link); err != nil {
+				return err
+			}
+			var errs []error
+			for _, a := range addrs {
+				if err := ops.addrReplace(link, &a); err != nil {
+					errs = append(errs, fmt.Errorf("address %s: %w", a.IPNet, err))
+				}
+			}
+			return errors.Join(errs...)
+		})
 	}
 
 	src := net.IP(nw.Address.AsSlice())
