@@ -9,6 +9,34 @@ import "go.datum.net/connect-go/internal/core"
 // Device is the host side of a tunnel: a TUN interface, such as one from
 // the tun package. It is the wireguard-go library's tun.Device, which reads
 // and writes batches at an offset that leaves room for TUN offload headers.
+//
+// The device belongs to the caller; the client never closes it. When
+// [Client.Run] returns, the client has also stopped reading the device, so
+// the device can be passed to the next Run without an old read taking the
+// first packets the host sends. The client ends its read in progress
+// through the first of these the device offers:
+//
+//   - A method ReadContext(ctx context.Context, bufs [][]byte, sizes []int,
+//     offset int) (int, error) that is Read but returns ctx's error,
+//     without taking a packet, once ctx ends. A packetio.Device has one.
+//   - A method SetReadDeadline(t time.Time) error after which a blocked
+//     Read returns an error once t passes, as a net.Conn's does.
+//   - A File method returning an *os.File whose SetReadDeadline works,
+//     which takes a non-blocking descriptor that Go's runtime polls. Every
+//     device from tun.Create or tun.FromFD on Linux, macOS and the BSDs
+//     has one. A descriptor-backed device of your own qualifies when it
+//     sets the descriptor non-blocking before calling os.NewFile, and its
+//     Read reads that file.
+//
+// For the last two the client sets a read deadline in the past to end the
+// Read, waits for the Read to return, and clears the deadline. Starting a
+// run clears any read deadline already set on the device.
+//
+// A device with none of these, such as a Wintun device on Windows, can't
+// have its Read ended. Run still returns at once, but its reader stays in
+// that Read until the device delivers a packet, which the reader drops, or
+// is closed. To reuse such a device, expect to lose that first packet, or
+// close it and open a new one.
 type Device = core.Device
 
 // Path is how a tunnel reached the provider: its transport path, "h3" or

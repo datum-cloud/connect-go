@@ -316,12 +316,13 @@ func (c *Client) credential(ctx context.Context) (Credential, error) {
 // without ending Run.
 //
 // Run reads dev from one goroutine that lasts across reconnects, so a
-// packet read during a reconnect reaches the next tunnel. When Run returns
-// it stops that reader and leaves dev open: closing the device is the
-// caller's, after Run has returned. A device Read can't be interrupted, so
-// the stopped reader exits only once its current Read returns, and the
-// packets that Read returns are dropped. Calling Run again on a device
-// that stays open can therefore lose the first batch the host sends.
+// packet read during a reconnect reaches the next tunnel. Before Run
+// returns it stops that reader and leaves dev open: closing the device is
+// the caller's, after Run has returned. For a device whose Read can be
+// ended, as [Device] lists, the reader has stopped reading by the time Run
+// returns, so dev can be passed to the next Run without losing a packet.
+// Any other device's reader exits only once its current Read returns, and
+// drops the packets that Read returns.
 func (c *Client) Run(ctx context.Context, dev Device) error {
 	defer c.driver.Release()
 	defer c.setIdle()

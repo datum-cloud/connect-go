@@ -109,7 +109,7 @@ Conformance section allows.
 |----|----------|--------|-------|
 | DEV-01 | Packets read during a reconnect reach the next tunnel | Covered | `packetio.TestPacketSentDuringReconnectReachesNextTunnel`, `masque.TestPacketsReadBetweenRunsReachNextRun`, `masque.TestUnsentPacketGoesToNextRun` |
 | DEV-02 | A device failure ends the attempt, reports `down` with the device's error, and reconnects with backoff | Covered | `packetio.TestDeviceCloseEndsAttempt`, `masque.TestDeviceFailureEndsRun` |
-| DEV-03 | Stopping the client leaves the device open | Covered | `packetio.TestStoppedClientLeavesDeviceUsable`, `masque.TestReleaseStopsPumpAndKeepsDriver` |
+| DEV-03 | Stopping the client leaves the device open | Covered | `packetio.TestStoppedClientLeavesDeviceUsable`, `masque.TestReleaseStopsPumpAndKeepsDriver`, `masque.TestStoppedRunReleasesDeviceRead` |
 
 ## MASQUE
 
