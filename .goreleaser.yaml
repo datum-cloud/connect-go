@@ -1,0 +1,73 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+#
+# connect-go is a library. Go consumers fetch it as a module from the
+# version tag, so a release builds no binaries and attaches no archives: it
+# publishes the GitHub release with its notes and the release-mode
+# conformance report for the tagged commit. The Release workflow
+# (.github/workflows/release.yaml) runs it only after the commit's checks
+# and `task conformance:release` have passed. See RELEASING.md.
+version: 2
+
+project_name: connect-go
+
+builds:
+  - skip: true
+
+# No archives, checksums or source tarball: the module proxy serves the
+# source, and a checksum of nothing is noise.
+archives:
+  - formats: [none]
+
+checksum:
+  disable: true
+
+source:
+  enabled: false
+
+changelog:
+  # The GitHub API links each entry to its commit and author.
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      # The repository merges with merge commits; the commits they bring in
+      # carry the change descriptions.
+      - "^Merge pull request "
+      - "^Merge branch "
+  groups:
+    - title: Features
+      regexp: '^feat(\([^)]*\))?!?:'
+      order: 0
+    - title: Fixes
+      regexp: '^fix(\([^)]*\))?!?:'
+      order: 1
+    - title: Documentation
+      regexp: '^docs(\([^)]*\))?!?:'
+      order: 2
+    - title: Other changes
+      order: 999
+
+release:
+  github:
+    owner: datum-cloud
+    name: connect-go
+  # A tag with a prerelease suffix (v0.1.0-rc.1) publishes as a prerelease,
+  # so it never becomes the latest release.
+  prerelease: auto
+  header: |
+    Install with:
+
+    ```sh
+    go get go.datum.net/connect-go@{{ .Tag }}
+    ```
+  footer: |
+    ## Conformance
+
+    `conformance-report-{{ .Tag }}.md` is the release-mode conformance
+    report (`task conformance:release`) for {{ .FullCommit }}, the commit
+    this release tags. See CONFORMANCE.md.
+  # Written by the Release workflow's conformance job before GoReleaser
+  # runs.
+  extra_files:
+    - glob: ./conformance-report.md
+      name_template: "conformance-report-{{ .Tag }}.md"

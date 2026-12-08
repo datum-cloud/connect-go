@@ -1,0 +1,198 @@
+name: Release
+
+# Publishes the GitHub release for a version tag: its notes and the
+# release-mode conformance report for the tagged commit. connect-go is a Go
+# module, so the tag itself is what consumers fetch; this workflow builds no
+# binaries. It publishes only when:
+#
+# - the tag names a commit on main,
+# - that commit's CI and Conformance checks passed, and
+# - `task conformance:release` passes on it, run again here.
+#
+# See RELEASING.md.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# One run per tag, never cancelled part-way through publishing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TASK_VERSION: '3.53.1'
+  # Keep in step with ci.yaml.
+  GORELEASER_VERSION: 'v2.20.5'
+
+jobs:
+  verify:
+    name: Verify the tagged commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      # To read the commit's check runs.
+      checks: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag and its commit
+        id: commit
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A Go module version: vMAJOR.MINOR.PATCH with an optional
+          # prerelease suffix.
+          if ! [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$TAG is not a semantic version tag (vMAJOR.MINOR.PATCH[-PRERELEASE])."
+            exit 1
+          fi
+          # The commit the tag names, whether the tag is annotated or not.
+          sha="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::$TAG names $sha, which is not on main. Tag a commit on main."
+            exit 1
+          fi
+          echo "$TAG names $sha, which is on main."
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # The checks a push to main runs on the commit. Each must have
+      # completed with success; skipped, neutral or cancelled don't count.
+      # A check that is still queued or running is waited for, so a tag
+      # pushed just after a merge doesn't fail. Only check runs created by
+      # GitHub Actions count.
+      - name: Wait for the commit's checks to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          required=(
+            'Lint, test and cross-compile'
+            'Test on macOS'
+            'GoReleaser snapshot'
+            'Contract scenarios'
+          )
+          deadline=$((SECONDS + 30 * 60))
+          while :; do
+            runs="$(gh api --paginate \
+              "repos/${REPOSITORY}/commits/${SHA}/check-runs?filter=latest&per_page=100" \
+              --jq '.check_runs[] | select(.app.slug == "github-actions") | [.name, .status, (.conclusion // "")] | @tsv')"
+            waiting=()
+            failed=()
+            for name in "${required[@]}"; do
+              matches="$(awk -F'\t' -v n="$name" '$1 == n' <<<"$runs")"
+              if [ -z "$matches" ] || awk -F'\t' '$2 != "completed" { found = 1 } END { exit !found }' <<<"$matches"; then
+                waiting+=("$name")
+              elif awk -F'\t' '$3 != "success" { found = 1 } END { exit !found }' <<<"$matches"; then
+                failed+=("$name ($(cut -f3 <<<"$matches" | sort -u | paste -sd, -))")
+              fi
+            done
+            if [ "${#failed[@]}" -gt 0 ]; then
+              printf '::error::Check did not pass on %s: %s\n' "$SHA" "${failed[@]}"
+              exit 1
+            fi
+            if [ "${#waiting[@]}" -eq 0 ]; then
+              echo "Every required check passed on $SHA."
+              exit 0
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              printf '::error::Check has not completed on %s: %s\n' "$SHA" "${waiting[@]}"
+              exit 1
+            fi
+            echo "Waiting for: $(IFS=,; echo "${waiting[*]}")"
+            sleep 30
+          done
+
+  conformance:
+    name: Release conformance
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check the vendored contract
+        run: task conformance:contract
+
+      # Fails unless every scenario in the pinned contract is covered and
+      # proven by tests that all ran and passed. The report it writes is
+      # the one the release publishes.
+      - name: Run the release conformance check
+        run: task conformance:release
+
+      - name: Add the report to the run's summary
+        if: ${{ !cancelled() }}
+        run: cat conformance-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-release
+          path: |
+            conformance-report.md
+            conformance.out
+          retention-days: 90
+
+  release:
+    name: Publish the release
+    needs: [verify, conformance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # GoReleaser creates the release and uploads the report.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          # GoReleaser reads the previous tag and the history for the notes.
+          fetch-depth: 0
+
+      - name: Check that the tag still names the verified commit
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          head="$(git rev-parse 'HEAD^{commit}')"
+          if [ "$head" != "$SHA" ]; then
+            echo "::error::The tag now names $head, not the verified $SHA."
+            exit 1
+          fi
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Download the conformance report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conformance-release
+
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
