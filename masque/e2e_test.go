@@ -174,10 +174,16 @@ type harness struct {
 
 func start(t *testing.T, cfg masque.Config, src connect.CredentialSource) *harness {
 	t.Helper()
+	return startWithBackoff(t, cfg, src, connect.Backoff{Initial: 10 * time.Millisecond, Max: 50 * time.Millisecond})
+}
+
+// startWithBackoff is start with the client's reconnect backoff.
+func startWithBackoff(t *testing.T, cfg masque.Config, src connect.CredentialSource, backoff connect.Backoff) *harness {
+	t.Helper()
 	client, err := connect.New(connect.Config{
 		MASQUE:     cfg,
 		Credential: src,
-		Backoff:    connect.Backoff{Initial: 10 * time.Millisecond, Max: 50 * time.Millisecond},
+		Backoff:    backoff,
 		Logger:     quietLogger(),
 	})
 	if err != nil {

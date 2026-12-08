@@ -77,6 +77,11 @@ type Device = tun.Device
 // purpose, and any other error for a failure the client retries with
 // backoff, such as [ErrNoAssignment] or [ErrProviderStatus].
 //
+// An error in that last group may carry the delay the provider asked for
+// before the next attempt, such as a 503's Retry-After, through a method
+// RetryAfter() time.Duration. The client then waits the longer of that
+// delay and its backoff, capped at the backoff's maximum.
+//
 // Release stops the driver's device reader once the client's Run has
 // returned. It leaves the device open and the driver usable by a later
 // Run.

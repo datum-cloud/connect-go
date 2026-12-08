@@ -134,6 +134,8 @@ type Provider struct {
 	prefix   netip.Prefix   // what the provider assigns to a session
 	routes   []netip.Prefix // what it advertises
 	h3Status int
+	status   int         // refuse every request with it, after the checks
+	header   http.Header // headers to refuse with status
 	current  *session
 	admitted []string
 	requests []Request
@@ -272,6 +274,25 @@ func (p *Provider) RefuseHTTP3(code int) {
 	p.mu.Lock()
 	p.h3Status = code
 	p.mu.Unlock()
+}
+
+// Refuse makes the provider answer every request, over HTTP/3 and HTTP/2,
+// with code and header once it passes the request checks, as the provider
+// does with a 503 and a Retry-After while a connector's previous session is
+// still being released. Zero admits requests again. RefuseHTTP3 takes
+// precedence for HTTP/3 requests.
+func (p *Provider) Refuse(code int, header http.Header) {
+	p.mu.Lock()
+	p.status = code
+	p.header = header.Clone()
+	p.mu.Unlock()
+}
+
+// refusal is the status and headers that Refuse set, or zero.
+func (p *Provider) refusal() (int, http.Header) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.status, p.header.Clone()
 }
 
 // Admitted lists the transport, "h3" or "h2", of every session the
@@ -514,6 +535,10 @@ func (p *Provider) serveH3(w http.ResponseWriter, r *http.Request) {
 		p.refuse(w, "h3", r, refuse, nil)
 		return
 	}
+	if code, header := p.refusal(); code != 0 {
+		p.refuse(w, "h3", r, code, header)
+		return
+	}
 	w.Header().Set("Capsule-Protocol", "?1")
 	w.WriteHeader(http.StatusOK)
 	str := w.(http3.HTTPStreamer).HTTPStream()
@@ -628,6 +653,10 @@ func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if code, header := p.admit(r); code != 0 {
+		p.refuse(w, "h2", r, code, header)
+		return
+	}
+	if code, header := p.refusal(); code != 0 {
 		p.refuse(w, "h2", r, code, header)
 		return
 	}
