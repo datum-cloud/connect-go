@@ -75,23 +75,60 @@ policy := netconfig.RoutePolicy{
 
 ctx, cancel := context.WithCancel(ctx)
 defer cancel()
+runDone := make(chan struct{})
+readerDone := make(chan struct{})
 go func() {
+	defer close(readerDone)
 	var configured connect.Network
-	for ev := range client.Events() {
+	// Run sends no event when ctx ends, and a terminal event is not Down,
+	// so clear what is still configured once Run has returned.
+	defer func() {
+		if configured.Address.IsValid() {
+			if err := netconfig.Clear(name, configured); err != nil {
+				log.Print(err)
+			}
+		}
+	}()
+	// handle applies or clears the network for one event. It returns false
+	// when that fails, after cancelling ctx to stop Run.
+	handle := func(ev connect.Event) bool {
 		switch ev.State {
 		case connect.StateUp, connect.StateFallback:
 			if err := netconfig.ApplyWithPolicy(name, ev.Network, policy); err != nil {
 				cancel()
-				return
+				return false
 			}
 			configured = ev.Network
 		case connect.StateDown:
 			if configured.Address.IsValid() {
-				if err := netconfig.Clear(name, configured); err != nil {
+				nw := configured
+				configured = connect.Network{}
+				if err := netconfig.Clear(name, nw); err != nil {
 					cancel()
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for {
+		select {
+		case ev := <-client.Events():
+			if !handle(ev) {
+				return
+			}
+		case <-runDone:
+			// Run has returned and sends nothing more. Take the events it
+			// sent before it returned, such as a terminal Replaced.
+			for {
+				select {
+				case ev := <-client.Events():
+					if !handle(ev) {
+						return
+					}
+				default:
 					return
 				}
-				configured = connect.Network{}
 			}
 		}
 	}
@@ -101,9 +138,13 @@ go func() {
 // connect.ErrReplaced or connect.ErrIncompatibleContract when the tunnel
 // can't continue.
 err = client.Run(ctx, dev)
+// Events is never closed, so tell the reader that Run has returned and
+// wait for it, whether ctx ended or Run stopped on a terminal error.
+close(runDone)
+<-readerDone
 ```
 
-Set the allowed assignment and route prefixes from trusted local configuration to match your VPC. Configure the MASQUE driver to check the provider's assigned prefix before it forwards packets. Use `netconfig.ApplyWithPolicy` to apply the network and `netconfig.Clear` to remove it when the tunnel goes down. `netconfig.Apply` configures a locally trusted address with an empty route list.
+Set the allowed assignment and route prefixes from trusted local configuration to match your VPC. Configure the MASQUE driver to check the provider's assigned prefix before it forwards packets. Use `netconfig.ApplyWithPolicy` to apply the network and `netconfig.Clear` to remove it when the tunnel goes down. Clear it again after `Run` returns: `Run` sends no event when the caller cancels `ctx`, and a terminal error ends with a `revoked`, `replaced` or `incompatible` event rather than `down`. `netconfig.Apply` configures a locally trusted address with an empty route list.
 
 When upgrading a persistent TUN interface, recreate it or remove routes installed by the previous SDK before applying the policy. The SDK preserves unmarked routes.
 
