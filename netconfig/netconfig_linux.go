@@ -7,10 +7,9 @@ package netconfig
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +23,8 @@ import (
 
 // Apply configures a dedicated tunnel interface with a locally trusted
 // address. Use [ApplyWithPolicy] for a provider assignment and its routes.
+// If a change fails, Apply reverses the changes it has made, as
+// [ApplyWithPolicy] does.
 func Apply(ifname string, nw connect.Network) error {
 	if err := validateAddress(nw.Address); err != nil {
 		return err
@@ -49,6 +50,10 @@ const routeProtocol netlink.RouteProtocol = 253
 //
 // The assignment and each advertised route must pass policy before the
 // interface is changed. When nw.Prefix is omitted, the assignment is nw.Address/128.
+//
+// If a change fails, ApplyWithPolicy reverses the changes it has already
+// made, newest first, so the interface keeps its earlier configuration. It
+// returns the failure joined with any error from reversing a change.
 func ApplyWithPolicy(ifname string, nw connect.Network, policy RoutePolicy) error {
 	if err := validateAddress(nw.Address); err != nil {
 		return err
@@ -62,7 +67,10 @@ func ApplyWithPolicy(ifname string, nw connect.Network, policy RoutePolicy) erro
 	return apply(ifname, nw)
 }
 
-func apply(ifname string, nw connect.Network) error {
+// apply reads the interface's state, then changes it one step at a time.
+// If a step fails, apply reverses the steps already taken, in reverse order,
+// and returns the step's error joined with any error from reversing them.
+func apply(ifname string, nw connect.Network) (err error) {
 	applyMu.Lock()
 	defer applyMu.Unlock()
 	link, err := resolveLink(ifname)
@@ -70,9 +78,10 @@ func apply(ifname string, nw connect.Network) error {
 		return err
 	}
 
+	// Read everything before the first change.
 	index := link.Attrs().Index
 	routes, err := retryDump(func() ([]netlink.Route, error) {
-		return netlink.RouteList(nil, netlink.FAMILY_V6)
+		return ops.routeList(netlink.FAMILY_V6)
 	})
 	if err != nil {
 		return fmt.Errorf("netconfig: list routes: %w", err)
@@ -81,26 +90,90 @@ func apply(ifname string, nw connect.Network) error {
 	if err != nil {
 		return err
 	}
-
-	if err := enableIPv6(ifname); err != nil {
-		return err
+	addrs, err := retryDump(func() ([]netlink.Addr, error) {
+		return ops.addrList(link, netlink.FAMILY_V6)
+	})
+	if err != nil {
+		return fmt.Errorf("netconfig: list addresses: %w", err)
 	}
-	if nw.MTU > 0 {
-		if err := netlink.LinkSetMTU(link, nw.MTU); err != nil {
+	ipv6Off, err := ops.ipv6Disabled(ifname)
+	if err != nil {
+		return fmt.Errorf("netconfig: IPv6 is unavailable on %s: %w", ifname, err)
+	}
+
+	var undo undoLog
+	defer func() {
+		if err != nil {
+			err = undo.rollback(err)
+		}
+	}()
+
+	// Container runtimes often start with IPv6 disabled, and an interface
+	// without IPv6 refuses the address.
+	if ipv6Off {
+		if err := ops.setIPv6Disabled(ifname, false); err != nil {
+			return fmt.Errorf("netconfig: IPv6 is disabled on %s and can't be enabled (%w); "+
+				"run the container with --sysctl net.ipv6.conf.all.disable_ipv6=0", ifname, err)
+		}
+		undo.add("enable IPv6", func() error { return ops.setIPv6Disabled(ifname, true) })
+	}
+	if oldMTU := link.Attrs().MTU; nw.MTU > 0 && nw.MTU != oldMTU {
+		if err := ops.linkSetMTU(link, nw.MTU); err != nil {
 			return fmt.Errorf("netconfig: MTU: %w", err)
 		}
+		undo.add(fmt.Sprintf("set MTU %d", nw.MTU), func() error { return ops.linkSetMTU(link, oldMTU) })
 	}
 	addr := tunnelAddress(nw.Address)
-	if err := netlink.AddrReplace(link, addr); err != nil {
+	if err := ops.addrReplace(link, addr); err != nil {
 		return fmt.Errorf("netconfig: address %s: %w", nw.Address, err)
 	}
-	if err := netlink.LinkSetUp(link); err != nil {
-		return fmt.Errorf("netconfig: link up: %w", err)
+	if i := slices.IndexFunc(addrs, func(a netlink.Addr) bool { return a.IP.Equal(addr.IP) }); i >= 0 {
+		old := addrs[i]
+		// Replaying the dumped entry restores its prefix length, flags and
+		// scope, and its lifetimes as they stood at the dump.
+		undo.add("replace address "+old.IPNet.String(), func() error { return ops.addrReplace(link, &old) })
+	} else {
+		undo.add("add address "+addr.IPNet.String(), func() error {
+			if err := ops.addrDel(link, addr); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
+				return err
+			}
+			return nil
+		})
 	}
+	if link.Attrs().Flags&net.FlagUp == 0 {
+		if err := ops.linkSetUp(link); err != nil {
+			return fmt.Errorf("netconfig: link up: %w", err)
+		}
+		// A down link holds no routes, since the kernel refuses them, but it
+		// can hold IPv6 addresses. Setting it down again removes them unless
+		// keep_addr_on_down is set, so put back the ones it started with.
+		undo.add("set link up", func() error {
+			if err := ops.linkSetDown(link); err != nil {
+				return err
+			}
+			var errs []error
+			for _, a := range addrs {
+				if err := ops.addrReplace(link, &a); err != nil {
+					errs = append(errs, fmt.Errorf("address %s: %w", a.IPNet, err))
+				}
+			}
+			return errors.Join(errs...)
+		})
+	}
+
 	src := net.IP(nw.Address.AsSlice())
-	for p, old := range existing {
+	for _, p := range slices.SortedFunc(maps.Keys(existing), netip.Prefix.Compare) {
+		old := existing[p]
 		if old.Src.Equal(src) {
 			continue
+		}
+		// Replace by deleting the owned route and adding exclusively. A
+		// concurrent route from another manager should never be overwritten.
+		if old.LinkIndex != 0 {
+			if err := ops.routeDel(&old); err != nil {
+				return fmt.Errorf("netconfig: route %s: %w", p, err)
+			}
+			undo.add("remove route "+p.String(), func() error { return restoreRoute(old) })
 		}
 		route := netlink.Route{
 			LinkIndex: index,
@@ -111,25 +184,35 @@ func apply(ifname string, nw connect.Network) error {
 			Family:    netlink.FAMILY_V6,
 			Table:     unix.RT_TABLE_MAIN,
 		}
-		if err := installRoute(&route, &old); err != nil {
+		if err := ops.routeAdd(&route); err != nil {
 			return fmt.Errorf("netconfig: route %s: %w", p, err)
 		}
+		undo.add("add route "+p.String(), func() error { return withdrawRoute(route) })
 	}
 
 	// Remove stale routes before removing their source addresses.
-	if err := removeRoutes(stale); err != nil {
-		return err
-	}
-	addrs, err := retryDump(func() ([]netlink.Addr, error) {
-		return netlink.AddrList(link, netlink.FAMILY_V6)
-	})
-	if err != nil {
-		return fmt.Errorf("netconfig: list addresses: %w", err)
+	for _, r := range stale {
+		if err := ops.routeDel(&r); err != nil {
+			if errors.Is(err, unix.ESRCH) {
+				continue
+			}
+			return fmt.Errorf("netconfig: remove route %s: %w", routePrefix(r), err)
+		}
+		undo.add("remove route "+routePrefix(r).String(), func() error { return restoreRoute(r) })
 	}
 	for _, a := range staleAddrs(addrs, nw.Address) {
-		if err := netlink.AddrDel(link, &a); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
+		if err := ops.addrDel(link, &a); err != nil {
+			if errors.Is(err, unix.EADDRNOTAVAIL) {
+				continue
+			}
 			return fmt.Errorf("netconfig: remove address %s: %w", a.IPNet, err)
 		}
+		undo.add("remove address "+a.IPNet.String(), func() error {
+			if err := ops.addrAdd(link, &a); err != nil && !errors.Is(err, unix.EEXIST) {
+				return err
+			}
+			return nil
+		})
 	}
 	return nil
 }
@@ -156,7 +239,7 @@ func Clear(ifname string, nw connect.Network) error {
 	index := link.Attrs().Index
 	routes, err := retryDump(func() ([]netlink.Route, error) {
 		filter := &netlink.Route{LinkIndex: index, Protocol: routeProtocol}
-		return netlink.RouteListFiltered(netlink.FAMILY_V6, filter, netlink.RT_FILTER_OIF|netlink.RT_FILTER_PROTOCOL)
+		return ops.routeListFiltered(netlink.FAMILY_V6, filter, netlink.RT_FILTER_OIF|netlink.RT_FILTER_PROTOCOL)
 	})
 	if err != nil {
 		return fmt.Errorf("netconfig: list routes: %w", err)
@@ -169,7 +252,7 @@ func Clear(ifname string, nw connect.Network) error {
 	}
 
 	addrs, err := retryDump(func() ([]netlink.Addr, error) {
-		return netlink.AddrList(link, netlink.FAMILY_V6)
+		return ops.addrList(link, netlink.FAMILY_V6)
 	})
 	if err != nil {
 		return fmt.Errorf("netconfig: list addresses: %w", err)
@@ -179,7 +262,7 @@ func Clear(ifname string, nw connect.Network) error {
 		if addr.IPNet == nil || !addr.Equal(*want) || addr.Flags&unix.IFA_F_NODAD == 0 {
 			continue
 		}
-		if err := netlink.AddrDel(link, &addr); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
+		if err := ops.addrDel(link, &addr); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
 			return fmt.Errorf("netconfig: remove address %s: %w", addr.IPNet, err)
 		}
 		break
@@ -227,7 +310,7 @@ func resolveLink(ifname string) (netlink.Link, error) {
 	if !validInterfaceName(ifname) {
 		return nil, fmt.Errorf("netconfig: invalid interface name %q", ifname)
 	}
-	link, err := netlink.LinkByName(ifname)
+	link, err := ops.linkByName(ifname)
 	if err != nil {
 		return nil, fmt.Errorf("netconfig: %s: %w", ifname, err)
 	}
@@ -240,7 +323,7 @@ func resolveLink(ifname string) (netlink.Link, error) {
 func removeRoutes(routes []netlink.Route) error {
 	var errs []error
 	for _, route := range routes {
-		if err := netlink.RouteDel(&route); err != nil && !errors.Is(err, unix.ESRCH) {
+		if err := ops.routeDel(&route); err != nil && !errors.Is(err, unix.ESRCH) {
 			errs = append(errs, fmt.Errorf("netconfig: remove route %s: %w", routePrefix(route), err))
 		}
 	}
@@ -359,21 +442,6 @@ func routePrefix(route netlink.Route) netip.Prefix {
 	return netip.PrefixFrom(addr, ones).Masked()
 }
 
-func installRoute(route, old *netlink.Route) error {
-	if old.LinkIndex == 0 {
-		return netlink.RouteAdd(route)
-	}
-	// Replace by deleting the owned route and adding exclusively. A
-	// concurrent route from another manager should never be overwritten.
-	if err := netlink.RouteDel(old); err != nil {
-		return err
-	}
-	if err := netlink.RouteAdd(route); err != nil {
-		return errors.Join(err, netlink.RouteAdd(old))
-	}
-	return nil
-}
-
 // ipNet converts p to a *net.IPNet.
 func ipNet(p netip.Prefix) *net.IPNet {
 	return &net.IPNet{IP: net.IP(p.Addr().AsSlice()), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}
@@ -394,23 +462,4 @@ func retryDump[T any](dump func() ([]T, error)) ([]T, error) {
 		}
 	}
 	return v, err
-}
-
-// enableIPv6 clears disable_ipv6 for the interface. Container runtimes
-// often start with IPv6 disabled, and an interface without IPv6 refuses
-// the address.
-func enableIPv6(ifname string) error {
-	path := filepath.Join("/proc/sys/net/ipv6/conf", ifname, "disable_ipv6")
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("netconfig: IPv6 is unavailable on %s: %w", ifname, err)
-	}
-	if len(b) > 0 && b[0] == '0' {
-		return nil
-	}
-	if err := os.WriteFile(path, []byte("0"), 0o644); err != nil {
-		return fmt.Errorf("netconfig: IPv6 is disabled on %s and can't be enabled (%w); "+
-			"run the container with --sysctl net.ipv6.conf.all.disable_ipv6=0", ifname, err)
-	}
-	return nil
 }
