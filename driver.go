@@ -32,6 +32,10 @@ import "go.datum.net/connect-go/internal/core"
 // Read, waits for the Read to return, and clears the deadline. Starting a
 // run clears any read deadline already set on the device.
 //
+// The wait is best effort and lasts at most about a second, so a device
+// that offers File must return the descriptor its Read reads from;
+// otherwise the old Read can outlive Run as if the device offered nothing.
+//
 // A device with none of these, such as a Wintun device on Windows, can't
 // have its Read ended. Run still returns at once, but its reader stays in
 // that Read until the device delivers a packet, which the reader drops, or
