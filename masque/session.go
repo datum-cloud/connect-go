@@ -6,11 +6,15 @@ package masque
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	connect "go.datum.net/connect-go/internal/core"
 )
@@ -78,8 +82,16 @@ type StatusError struct {
 	// galactic-contract-versions header, when it has one.
 	Versions []string
 
-	hasVersions bool // the response had a galactic-contract-versions header
+	hasVersions bool          // the response had a galactic-contract-versions header
+	retryAfter  time.Duration // the 503's Retry-After delay, or zero
 }
+
+// RetryAfter is how long the provider asked the client to wait before its
+// next request, from the Retry-After header of a 503. It is zero for any
+// other status, and when the header is missing, malformed or in the past.
+// A connect.Client waits at least this long, up to its Backoff.Max, before
+// it reconnects.
+func (e *StatusError) RetryAfter() time.Duration { return e.retryAfter }
 
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("masque: provider refused the %s request: %d %s", e.HTTP, e.Code, http.StatusText(e.Code))
@@ -92,6 +104,9 @@ func (e *StatusError) Is(target error) bool { return target == connect.ErrProvid
 // status and headers.
 func newStatusError(h HTTP, code int, header http.Header) *StatusError {
 	e := &StatusError{HTTP: h, Code: code}
+	if code == http.StatusServiceUnavailable {
+		e.retryAfter = parseRetryAfter(header.Get("Retry-After"), time.Now())
+	}
 	if values := header.Values("Galactic-Contract-Versions"); len(values) > 0 {
 		e.hasVersions = true
 		for _, v := range values {
@@ -103,6 +118,40 @@ func newStatusError(h HTTP, code int, header http.Header) *StatusError {
 		}
 	}
 	return e
+}
+
+// parseRetryAfter returns the delay a Retry-After value asks for, in
+// delta-seconds or as an HTTP-date measured from now (RFC 9110, section
+// 10.2.3). It returns zero for an empty or malformed value and for a date
+// that is not after now.
+func parseRetryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	if v[0] >= '0' && v[0] <= '9' {
+		// ParseUint can report an overflow before it reaches a bad byte,
+		// so check every byte is a digit first.
+		if strings.IndexFunc(v, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			return 0
+		}
+		n, err := strconv.ParseUint(v, 10, 64)
+		if errors.Is(err, strconv.ErrRange) {
+			return math.MaxInt64 // digits only, more seconds than a Duration holds
+		}
+		if err != nil {
+			return 0
+		}
+		if n > math.MaxInt64/uint64(time.Second) {
+			return math.MaxInt64
+		}
+		return time.Duration(n) * time.Second
+	}
+	t, err := http.ParseTime(v)
+	if err != nil {
+		return 0
+	}
+	return max(t.Sub(now), 0)
 }
 
 // incompatibleContract returns the error for a provider that refused the

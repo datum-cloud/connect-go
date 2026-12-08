@@ -484,18 +484,46 @@ func (c *Client) clearNetworkChanged() {
 	}
 }
 
-// down reports the tunnel down, waits out the backoff and doubles it. A
+// down reports the tunnel down, waits out the backoff and doubles it. When
+// err carries a delay the provider asked for, such as a 503's Retry-After,
+// down waits the longer of that delay and the backoff, but never longer
+// than Backoff.Max, and then doubles the backoff as usual. A
 // NetworkChanged call cuts the wait short and resets the backoff. It
 // returns false when ctx ended during the wait.
 func (c *Client) down(ctx context.Context, err error, wait *time.Duration) bool {
-	c.log.Warn("tunnel down", "err", err, "retry_in", *wait)
+	d := c.retryWait(err, *wait)
+	c.log.Warn("tunnel down", "err", err, "retry_in", d)
 	c.emit(Event{State: StateDown, Err: err})
-	return c.sleep(ctx, wait)
+	return c.sleepFor(ctx, wait, d)
+}
+
+// retryAfter is implemented by a driver error that carries the delay the
+// provider asked for before the next attempt, such as masque.StatusError
+// for a 503 with a Retry-After header.
+type retryAfter interface {
+	error
+	RetryAfter() time.Duration
+}
+
+// retryWait is how long to wait after err with the backoff at wait: wait,
+// or the delay err asks for when that is longer, capped at Backoff.Max.
+func (c *Client) retryWait(err error, wait time.Duration) time.Duration {
+	ra, ok := errors.AsType[retryAfter](err)
+	if !ok {
+		return wait
+	}
+	return max(wait, min(ra.RetryAfter(), c.cfg.Backoff.Max))
 }
 
 // sleep waits out the backoff and doubles it, as down does after it reports.
 func (c *Client) sleep(ctx context.Context, wait *time.Duration) bool {
-	t := time.NewTimer(*wait)
+	return c.sleepFor(ctx, wait, *wait)
+}
+
+// sleepFor waits d, then doubles the backoff at wait. A NetworkChanged call
+// cuts the wait short and resets the backoff instead.
+func (c *Client) sleepFor(ctx context.Context, wait *time.Duration, d time.Duration) bool {
+	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
