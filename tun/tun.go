@@ -10,6 +10,13 @@
 // (utun), Windows (Wintun), FreeBSD and OpenBSD. FromFD is not available on
 // Windows, which has no TUN file descriptors; there it returns an error
 // wrapping errors.ErrUnsupported.
+//
+// Outside Windows, both return a device on a non-blocking descriptor whose
+// File supports read deadlines. That lets a client end its read of the
+// device when its Run returns, so the open device can be passed to the
+// next Run without an old read taking its first packets. A Wintun device
+// on Windows has no File, and a stopped client's read of it lasts until
+// the device delivers a packet or is closed; see connect.Device.
 package tun
 
 import (
