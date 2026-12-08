@@ -95,6 +95,9 @@ type Config struct {
 	// clientID is the galactic-client-id, which a Client sets so that every
 	// session it opens carries the same one.
 	clientID string
+	// h3Readers is set only by tests, to wrap what an HTTP/3 session's
+	// readers read.
+	h3Readers *h3ReaderHook
 }
 
 // withClientID returns a copy of c that sends id as its galactic-client-id.

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -156,6 +157,96 @@ func TestSessionEndWithReason2FetchesTheCredentialAgain(t *testing.T) {
 		if got := reqs[len(reqs)-1].Header.Get("Authorization"); got != "Bearer rotated" {
 			t.Errorf("the new session used %q, want the rotated credential", got)
 		}
+	})
+}
+
+// eachH3ReaderOrder runs fn on HTTP/3 once with each of the session's two
+// readers, the stream's and the datagrams', forced to learn first that the
+// session's stream ended, and checks that fn ended a session in that order.
+func eachH3ReaderOrder(t *testing.T, fn func(t *testing.T, p *masquetest.Provider, cfg masque.Config)) {
+	t.Helper()
+	orders := []struct {
+		name  string
+		order masque.H3ReaderOrder
+	}{
+		{"stream reader first", masque.StreamReaderFirst},
+		{"datagram reader first", masque.DatagramReaderFirst},
+	}
+	for _, o := range orders {
+		t.Run(o.name, func(t *testing.T) {
+			p := masquetest.New(t, masquetest.Options{})
+			cfg := p.Config()
+			cfg.HTTP = masque.HTTPH3
+			cfg, forced := masque.WithH3ReaderOrder(cfg, o.order)
+			fn(t, p, cfg)
+			waitUntil(t, "a session to end with the "+o.name, func() bool { return forced() > 0 })
+		})
+	}
+}
+
+// TestSessionEndIsTheSameInEitherH3ReaderOrder checks that the reason an
+// HTTP/3 session ended doesn't depend on which of its readers learns first
+// that the stream ended: reason 1 ends the run with ErrReplaced, reason 2
+// reports CredentialRefused and fetches the credential again, and a reset
+// without a reason reconnects.
+func TestSessionEndIsTheSameInEitherH3ReaderOrder(t *testing.T) {
+	t.Run("reason 1", func(t *testing.T) {
+		eachH3ReaderOrder(t, func(t *testing.T, p *masquetest.Provider, cfg masque.Config) {
+			h := start(t, cfg, credential.Static(p.Token()))
+			_, next := h.wait(t, 0, isState(connect.StateUp))
+			p.EndSessionWithReason(masquetest.ReasonReplaced)
+			ev, _ := h.wait(t, next, isState(connect.StateReplaced))
+			if !errors.Is(ev.Err, connect.ErrReplaced) {
+				t.Errorf("replaced event error = %v", ev.Err)
+			}
+			if err := h.endRun(t); !errors.Is(err, connect.ErrReplaced) {
+				t.Errorf("Run = %v, want an error wrapping ErrReplaced", err)
+			}
+			if got := p.Admitted(); len(got) != 1 {
+				t.Errorf("provider admitted %v; a replaced client must not reconnect", got)
+			}
+		})
+	})
+	t.Run("reason 2", func(t *testing.T) {
+		eachH3ReaderOrder(t, func(t *testing.T, p *masquetest.Provider, cfg masque.Config) {
+			var fetches atomic.Int32
+			src := credential.Func(func(context.Context) (connect.Credential, error) {
+				fetches.Add(1)
+				return connect.BearerToken(p.Token()), nil
+			})
+			h := start(t, cfg, src)
+			_, next := h.wait(t, 0, isState(connect.StateUp))
+			before := fetches.Load()
+			p.SetToken("rotated") // the old credential is retired
+			p.EndSessionWithReason(masquetest.ReasonCredential)
+			down, next := h.wait(t, next, isState(connect.StateDown))
+			if !errors.Is(down.Err, connect.ErrCredentialRefused) {
+				t.Errorf("down error = %v, want CredentialRefused", down.Err)
+			}
+			h.wait(t, next, isState(connect.StateUp))
+			if got := fetches.Load(); got <= before {
+				t.Errorf("the credential was fetched %d times before the end and %d after; want it fetched again", before, got)
+			}
+			reqs := p.Requests()
+			if got := reqs[len(reqs)-1].Header.Get("Authorization"); got != "Bearer rotated" {
+				t.Errorf("the new session used %q, want the rotated credential", got)
+			}
+		})
+	})
+	t.Run("reset", func(t *testing.T) {
+		eachH3ReaderOrder(t, func(t *testing.T, p *masquetest.Provider, cfg masque.Config) {
+			h := start(t, cfg, credential.Static(p.Token()))
+			_, next := h.wait(t, 0, isState(connect.StateUp))
+			p.ResetSession()
+			down, next := h.wait(t, next, isState(connect.StateDown))
+			if errors.Is(down.Err, connect.ErrReplaced) || errors.Is(down.Err, connect.ErrCredentialRefused) {
+				t.Errorf("down error = %v; the provider gave no reason", down.Err)
+			}
+			h.wait(t, next, isState(connect.StateUp))
+			if got := h.client.Stats().Reconnects; got != 1 {
+				t.Errorf("Reconnects = %d, want 1", got)
+			}
+		})
 	})
 }
 

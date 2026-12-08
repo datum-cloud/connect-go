@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -116,8 +117,13 @@ func dialH3(ctx context.Context, cfg Config, credential string) (Session, error)
 
 	t := newTunnel(sessCtx, HTTPH3, &h3Carrier{rstr: rstr, qconn: qconn}, cfg.AssignmentPolicy)
 	context.AfterFunc(t.ctx, func() { cancel(nil) })
-	go t.readCapsules(newCapsuleReader(rstr))
-	go t.readH3Datagrams(rstr)
+	var stream io.Reader = rstr
+	var datagrams datagramSource = rstr
+	if cfg.h3Readers != nil {
+		stream, datagrams = cfg.h3Readers.wrap(t, stream, datagrams)
+	}
+	go t.readCapsules(newCapsuleReader(stream))
+	go t.readH3Datagrams(datagrams)
 	if err := t.awaitNetwork(ctx); err != nil {
 		_ = t.Close()
 		return nil, err
@@ -172,6 +178,13 @@ func openH3Stream(ctx context.Context, cc *http3.ClientConn, req *http.Request) 
 // HTTP Datagrams from.
 type datagramSource interface {
 	ReceiveDatagram(ctx context.Context) ([]byte, error)
+}
+
+// h3ReaderHook wraps an HTTP/3 session's stream and datagram source before
+// the tunnel's readers read them. Only tests set one, to decide which reader
+// learns first that the session's stream ended.
+type h3ReaderHook struct {
+	wrap func(t *tunnel, stream io.Reader, datagrams datagramSource) (io.Reader, datagramSource)
 }
 
 // readH3Datagrams hands the session's HTTP Datagrams to the tunnel until the
