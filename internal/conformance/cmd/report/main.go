@@ -10,7 +10,8 @@
 // By default the report shows partial progress: a pending scenario is
 // reported but doesn't fail it. With -release it fails unless every
 // scenario in the pinned contract is listed once, covered, and proven by
-// tests that all ran and passed. It names each scenario that isn't, under
+// tests that all ran and passed, with none of their subtests skipped or
+// failed. It names each scenario that isn't, under
 // "Release blockers", so a release can't claim full conformance with a
 // pending, missing, skipped or failed scenario.
 //
@@ -49,15 +50,20 @@ type event struct {
 // results holds the outcome of each top-level test, by import path and
 // test name, and the packages that failed.
 type results struct {
-	tests    map[[2]string]string // "pass", "fail" or "skip"
-	output   map[[2]string][]string
+	tests  map[[2]string]string // "pass", "fail" or "skip"
+	output map[[2]string][]string
+	// subtests lists, for each top-level test, the subtests at any depth
+	// that were skipped or failed, as "subtest h3 skipped". A parent test
+	// passes when some of its subtests skip, so release mode reads these
+	// to tell a scenario proven in full from one proven in part.
+	subtests map[[2]string][]string
 	failed   []string // packages that failed or didn't build
 	failures int      // tests that failed
 	events   int
 }
 
 func read(r io.Reader) (*results, error) {
-	res := &results{tests: map[[2]string]string{}, output: map[[2]string][]string{}}
+	res := &results{tests: map[[2]string]string{}, output: map[[2]string][]string{}, subtests: map[[2]string][]string{}}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for sc.Scan() {
@@ -71,7 +77,7 @@ func read(r io.Reader) (*results, error) {
 		if pkg == "" {
 			pkg = ev.ImportPath
 		}
-		top, _, sub := strings.Cut(ev.Test, "/")
+		top, subName, sub := strings.Cut(ev.Test, "/")
 		key := [2]string{pkg, top}
 		switch {
 		case ev.Action == "build-fail":
@@ -86,6 +92,10 @@ func read(r io.Reader) (*results, error) {
 			if ev.Action == "fail" {
 				res.failures++
 			}
+		case sub && ev.Action == "skip":
+			res.subtests[key] = append(res.subtests[key], "subtest "+subName+" skipped")
+		case sub && ev.Action == "fail":
+			res.subtests[key] = append(res.subtests[key], "subtest "+subName+" failed")
 		}
 	}
 	return res, sc.Err()
@@ -250,19 +260,39 @@ func run(in io.Reader, out io.Writer, o options) (bool, error) {
 		var refs []string
 		for _, t := range r.Tests {
 			result := "missing"
+			var subtests []string
 			if path, found := paths[t]; found {
-				if got, ran := res.tests[[2]string{path, t.Name}]; ran {
+				key := [2]string{path, t.Name}
+				if got, ran := res.tests[key]; ran {
 					result = got
+					subtests = res.subtests[key]
 				} else {
 					result = "not run"
 				}
 			}
-			if result != "pass" {
+			switch {
+			case result != "pass":
 				passed = false
 				notPassed = append(notPassed, fmt.Sprintf("%s: %s %s", r.ID, t, result))
 				blocked.add(r.ID, fmt.Sprintf("%s %s", t, result))
+				if o.release {
+					for _, st := range subtests {
+						blocked.add(r.ID, fmt.Sprintf("%s %s", t, st))
+					}
+				}
 				refs = append(refs, fmt.Sprintf("`%s` (**%s**)", t, result))
-			} else {
+			case len(subtests) > 0 && o.release:
+				// The test passed, but some of what it proves didn't run.
+				passed = false
+				for _, st := range subtests {
+					notPassed = append(notPassed, fmt.Sprintf("%s: %s %s", r.ID, t, st))
+					blocked.add(r.ID, fmt.Sprintf("%s %s", t, st))
+				}
+				refs = append(refs, fmt.Sprintf("`%s` (**%s**)", t, strings.Join(subtests, ", ")))
+			case len(subtests) > 0:
+				// Noted, without failing the development report.
+				refs = append(refs, fmt.Sprintf("`%s` (%s)", t, strings.Join(subtests, ", ")))
+			default:
 				refs = append(refs, fmt.Sprintf("`%s`", t))
 			}
 		}

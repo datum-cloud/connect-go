@@ -179,6 +179,46 @@ func TestRunRelease(t *testing.T) {
 			output: []string{"MASQUE-01: masque.TestB skip"},
 		},
 		{
+			name:   "every subtest of a mapped test is skipped",
+			matrix: releaseMatrix,
+			in: ev("pass", "", "TestA") + ev("skip", "/masque", "TestB/h2") + ev("skip", "/masque", "TestB/h3") +
+				ev("pass", "/masque", "TestB"),
+			output: []string{
+				"Release blocked by 1 scenarios: MASQUE-01.",
+				"MASQUE-01: masque.TestB subtest h2 skipped; masque.TestB subtest h3 skipped",
+				"| MASQUE-01 | Covered | **FAIL** | `masque.TestB` (**subtest h2 skipped, subtest h3 skipped**) |",
+			},
+		},
+		{
+			name:   "one of two subtests of a mapped test is skipped",
+			matrix: releaseMatrix,
+			in: ev("pass", "", "TestA") + ev("pass", "/masque", "TestB/h2") + ev("skip", "/masque", "TestB/h3") +
+				ev("pass", "/masque", "TestB"),
+			output:  []string{"Release blocked by 1 scenarios: MASQUE-01.", "MASQUE-01: masque.TestB subtest h3 skipped"},
+			without: []string{"subtest h2"},
+		},
+		{
+			name:   "a nested subtest of a mapped test is skipped",
+			matrix: releaseMatrix,
+			in: ev("pass", "", "TestA/ok") + ev("skip", "", "TestA/h3/big") + ev("pass", "", "TestA/h3") + ev("pass", "", "TestA") +
+				ev("pass", "/masque", "TestB"),
+			output: []string{"CORE-01: connect.TestA subtest h3/big skipped"},
+		},
+		{
+			name:   "a subtest of a mapped test fails",
+			matrix: releaseMatrix,
+			in: ev("pass", "", "TestA") + ev("pass", "/masque", "TestB/h2") + ev("fail", "/masque", "TestB/h3") +
+				ev("fail", "/masque", "TestB") + ev("fail", "/masque", ""),
+			output: []string{"MASQUE-01: masque.TestB fail; masque.TestB subtest h3 failed"},
+		},
+		{
+			name:    "a skipped subtest of an unmapped test doesn't block",
+			matrix:  releaseMatrix,
+			in:      allPass + ev("skip", "/masque", "TestC/h3"),
+			ok:      true,
+			without: []string{"Release blockers"},
+		},
+		{
 			name:   "a mapped test doesn't run",
 			matrix: releaseMatrix,
 			in:     ev("pass", "", "TestA"),
@@ -280,5 +320,24 @@ func TestRunReleaseReadsTheContract(t *testing.T) {
 	o := options{matrix: matrix, root: root, release: true, contract: filepath.Join(root, "nowhere")}
 	if _, err := run(strings.NewReader(allPass), &strings.Builder{}, o); err == nil {
 		t.Error("run passed without the contract's documents")
+	}
+}
+
+// TestRunDevelopmentNotesSkippedSubtests checks that without -release a
+// mapped test with a skipped subtest is noted in the report but doesn't
+// fail it.
+func TestRunDevelopmentNotesSkippedSubtests(t *testing.T) {
+	root, matrix := fixtureWith(t, releaseMatrix)
+	in := ev("pass", "", "TestA") + ev("pass", "/masque", "TestB/h2") + ev("skip", "/masque", "TestB/h3") + ev("pass", "/masque", "TestB")
+	var out strings.Builder
+	ok, err := run(strings.NewReader(in), &out, options{matrix: matrix, root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Errorf("the development report failed on a skipped subtest:\n%s", out.String())
+	}
+	if want := "| MASQUE-01 | Covered | pass | `masque.TestB` (subtest h3 skipped) |"; !strings.Contains(out.String(), want) {
+		t.Errorf("report doesn't contain %q:\n%s", want, out.String())
 	}
 }

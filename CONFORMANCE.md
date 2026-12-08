@@ -42,7 +42,9 @@ It runs the same suite and fails unless every scenario in the pinned
 contract appears here once, is covered, and is proven by tests that all ran
 and passed. A pending scenario, a scenario missing from this file, or a
 mapped test that failed, was skipped, didn't run or doesn't exist makes it
-exit non-zero. The report's heading reads `(release)`, and its Release
+exit non-zero. So does a mapped test that passed while one of its subtests,
+such as its HTTP/3 run, was skipped or failed. `task conformance` notes such
+a subtest in the report without failing. The report's heading reads `(release)`, and its Release
 blockers section names each scenario that blocks the release and why. Both
 tasks write the report to `conformance-report.md` and the `go test -json`
 events to `conformance.out`.
