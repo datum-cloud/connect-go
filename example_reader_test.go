@@ -14,29 +14,47 @@ import (
 )
 
 // runWithExampleReader runs c the way ExampleClient and the README do: a
-// goroutine reads Events until ctx ends, and once Run returns the caller
-// cancels ctx and waits for the reader. Each event the reader takes is
-// sent on seen. It returns Run's error and whether the reader stopped
-// within a few seconds of Run returning.
+// goroutine reads Events, and once Run returns the caller tells it so and
+// waits for it, after it has taken the events Run sent before returning.
+// Each event the reader takes is sent on seen. It returns Run's error and
+// whether the reader stopped within a few seconds of Run returning.
+//
+// TestREADMEEventReaderMatchesExampleClient checks that the code from
+// runDone through close(runDone) matches the examples' copy.
 func runWithExampleReader(parent context.Context, c *Client, seen chan<- State) (runErr error, readerStopped bool) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	runDone := make(chan struct{})
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		for {
-			var ev Event
-			select {
-			case <-ctx.Done():
-				return
-			case ev = <-c.Events():
-			}
+		handle := func(ev Event) bool {
 			seen <- ev.State
+			return true
+		}
+		for {
+			select {
+			case ev := <-c.Events():
+				if !handle(ev) {
+					return
+				}
+			case <-runDone:
+				for {
+					select {
+					case ev := <-c.Events():
+						if !handle(ev) {
+							return
+						}
+					default:
+						return
+					}
+				}
+			}
 		}
 	}()
 
 	runErr = c.Run(ctx, nil)
-	cancel()
+	close(runDone)
 	select {
 	case <-readerDone:
 		return runErr, true
@@ -46,8 +64,8 @@ func runWithExampleReader(parent context.Context, c *Client, seen chan<- State) 
 }
 
 // TestExampleReaderStopsOnTerminalError checks that the example's reader
-// stops when Run returns a terminal error, although no event follows the
-// terminal one.
+// takes the terminal event and then stops when Run returns, although no
+// event follows the terminal one.
 func TestExampleReaderStopsOnTerminalError(t *testing.T) {
 	d := &fakeDriver{steps: []step{func(context.Context, Credential, core.Reporter) error {
 		return errors.Join(ErrReplaced, errors.New("closed by provider"))
@@ -61,6 +79,14 @@ func TestExampleReaderStopsOnTerminalError(t *testing.T) {
 	}
 	if !stopped {
 		t.Fatal("reader still running after Run returned a terminal error")
+	}
+	close(seen)
+	var last State
+	for s := range seen {
+		last = s
+	}
+	if last != StateReplaced {
+		t.Errorf("last event the reader took = %v, want %v", last, StateReplaced)
 	}
 }
 

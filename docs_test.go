@@ -27,16 +27,16 @@ var forbiddenDoc = regexp.MustCompile(`WireGuard|IPsec|(?i:key ?pair)|X\.509 cli
 var forbiddenName = regexp.MustCompile(`(?i)wireguard|ipsec|keypair|^Certificate$|^Driver$|^Reporter$`)
 
 // exampleReaderCode returns the lines of src from the line that starts
-// with "readerDone :=" through the line "<-readerDone": the event reader
-// and its shutdown. It drops blank lines, comments and log calls, which
-// the README leaves out of its copy, and leading whitespace.
-func exampleReaderCode(t *testing.T, where, src string) []string {
+// with "runDone :=" through the line end: the event reader and its
+// shutdown. It drops blank lines, comments, log calls and leading
+// whitespace.
+func exampleReaderCode(t *testing.T, where, src, end string) []string {
 	t.Helper()
 	var out []string
 	in := false
 	for _, line := range strings.Split(src, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "readerDone :=") {
+		if strings.HasPrefix(line, "runDone :=") {
 			in = true
 		}
 		if !in {
@@ -49,17 +49,50 @@ func exampleReaderCode(t *testing.T, where, src string) []string {
 			continue
 		}
 		out = append(out, line)
-		if line == "<-readerDone" {
+		if line == end {
 			return out
 		}
 	}
-	t.Fatalf("%s: no event reader from readerDone := through <-readerDone", where)
+	t.Fatalf("%s: no event reader from runDone := through %s", where, end)
 	return nil
+}
+
+// runLine matches the line that calls Run, whose receiver, device and
+// result variable differ between the examples and the test copy.
+var runLine = regexp.MustCompile(`^\w+ = \w+\.Run\(ctx, \w+\)$`)
+
+// readerSkeleton reduces reader code to how it reads events and stops:
+// it drops the handle and deferred cleanup closures and the network it
+// tracks, and spells the client c and the event type Event.
+func readerSkeleton(lines []string) []string {
+	var out []string
+	depth := 0 // brace depth inside a dropped closure, or 0
+	for _, line := range lines {
+		if depth == 0 && (strings.HasPrefix(line, "handle := func(") || line == "defer func() {") {
+			depth = 1
+			continue
+		}
+		if depth > 0 {
+			depth += strings.Count(line, "{") - strings.Count(line, "}")
+			continue
+		}
+		if strings.HasPrefix(line, "var configured") {
+			continue
+		}
+		line = strings.ReplaceAll(line, "client.", "c.")
+		line = strings.ReplaceAll(line, "connect.Event", "Event")
+		if runLine.MatchString(line) {
+			line = "Run"
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 // TestREADMEEventReaderMatchesExampleClient checks that the README's event
 // reader and its shutdown match the compiled ExampleClient, so the README
-// can't drift back to a reader that outlives Run.
+// can't drift back to a reader that outlives Run, and that the way both
+// read events and stop matches the copy the example reader tests run.
 func TestREADMEEventReaderMatchesExampleClient(t *testing.T) {
 	readme, err := os.ReadFile("README.md")
 	if err != nil {
@@ -69,11 +102,22 @@ func TestREADMEEventReaderMatchesExampleClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := exampleReaderCode(t, "README.md", string(readme))
-	want := exampleReaderCode(t, "example_test.go", string(example))
+	tested, err := os.ReadFile("example_reader_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := exampleReaderCode(t, "README.md", string(readme), "<-readerDone")
+	want := exampleReaderCode(t, "example_test.go", string(example), "<-readerDone")
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("README event reader differs from ExampleClient\nREADME:\n%s\n\nExampleClient:\n%s",
 			strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	skeleton := readerSkeleton(exampleReaderCode(t, "example_test.go", string(example), "close(runDone)"))
+	testCopy := readerSkeleton(exampleReaderCode(t, "example_reader_test.go", string(tested), "close(runDone)"))
+	if strings.Join(skeleton, "\n") != strings.Join(testCopy, "\n") {
+		t.Errorf("ExampleClient reads events or stops differently from the tested copy\nExampleClient:\n%s\n\nexample_reader_test.go:\n%s",
+			strings.Join(skeleton, "\n"), strings.Join(testCopy, "\n"))
 	}
 }
 
