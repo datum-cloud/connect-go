@@ -17,9 +17,15 @@ This repository contains only the library. It builds no binaries; applications s
 
 ## Install
 
+The module is published at `go.datum.net/connect-go` and resolves through the public Go module proxy, so no `replace` directive or local copy is needed. No release is tagged yet, so install the latest commit on `main`:
+
 ```sh
-go get go.datum.net/connect-go
+go get go.datum.net/connect-go@main
 ```
+
+Go records it as an untagged pseudo-version, such as `v0.0.0-20261208142858-81321a3e1efb`, that pins that commit. Until the first release, `@latest` and a plain `go get go.datum.net/connect-go` resolve to the same pseudo-version. Once the first release is tagged, `go get go.datum.net/connect-go@latest` gets the newest tagged release instead.
+
+The SDK's release version and the SDK contract version it speaks are separate numbers. The release version is the module's Git tag, or the pseudo-version above, and tracks the Go API. The contract version is the wire behavior the client agrees on with a provider, sent as `Galactic-Contract-Version` and reported by `connect.ContractVersion`. This version of the SDK speaks contract 0.2.
 
 The module needs Go 1.27.4 or later. Its root package is named `connect`, so the import path ends in `connect-go` but code refers to `connect`:
 
@@ -34,13 +40,6 @@ import (
 	"go.datum.net/connect-go/tun"
 )
 ```
-
-> [!NOTE]
-> `go.datum.net/connect-go` doesn't resolve yet: the vanity import path needs an entry in `datum-cloud/go-imports`, and the source isn't published. Until then, put a copy of the source in a `connect-go` directory next to your module and point at it:
->
-> ```sh
-> go mod edit -replace go.datum.net/connect-go=../connect-go
-> ```
 
 ## Use it
 
