@@ -84,11 +84,13 @@ func main() {
 	root := flag.String("root", ".", "the module's directory")
 	summary := flag.String("summary", os.Getenv("GITHUB_STEP_SUMMARY"), "also append the report to this file")
 	revision := flag.String("revision", "", "the SDK revision tested, for the report's heading")
-	contractURL := flag.Bool("contract-url", false, "print the pinned contract's raw URL and exit")
+	documentURLs := flag.Bool("document-urls", false, "print the path and raw URL of each pinned contract document, and exit")
 	flag.Parse()
 
-	if *contractURL {
-		fmt.Println(conformance.ContractRawURL)
+	if *documentURLs {
+		for _, doc := range conformance.Documents {
+			fmt.Println(doc, conformance.DocumentRawURL(doc))
+		}
 		return
 	}
 	ok, err := run(os.Stdin, os.Stdout, *matrix, *root, *summary, *revision)

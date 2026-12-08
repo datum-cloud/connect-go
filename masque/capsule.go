@@ -14,20 +14,24 @@ import (
 	"github.com/quic-go/quic-go/quicvarint"
 )
 
-// Capsule types used over HTTP/2: DATAGRAM from RFC 9297 section 3.5, and
-// ADDRESS_ASSIGN and ROUTE_ADVERTISEMENT from RFC 9484 section 4.7.
+// Capsule types a session uses: DATAGRAM from RFC 9297 section 3.5 (HTTP/2
+// only; HTTP/3 sends datagrams as QUIC DATAGRAM frames), ADDRESS_ASSIGN and
+// ROUTE_ADVERTISEMENT from RFC 9484 section 4.7, and the contract's own
+// SESSION_END. Datum's types are larger than 0x3fffffff, so they travel as
+// 8-byte variable-length integers.
 const (
 	capsuleDatagram           = 0x00
 	capsuleAddressAssign      = 0x01
 	capsuleRouteAdvertisement = 0x03
+	capsuleSessionEnd         = 0x67616c02
 )
 
-// maxCapsuleValue bounds a capsule value read into memory. A larger capsule,
-// of any type, is malformed.
-const maxCapsuleValue = 65535 + 16
+// maxCapsuleValue bounds a capsule value read into memory: the contract's
+// 64 KiB. A larger capsule, of any type, is malformed.
+const maxCapsuleValue = 64 * 1024
 
-// errMalformedCapsule ends an HTTP/2 session on a capsule that can't be
-// parsed or is larger than maxCapsuleValue.
+// errMalformedCapsule ends a session on a capsule that can't be parsed or
+// is larger than maxCapsuleValue.
 var errMalformedCapsule = errors.New("masque: malformed capsule")
 
 // capsuleReader reads capsules from a stream: Type (i), Length (i), Value.
@@ -85,6 +89,17 @@ func parseDatagram(v []byte) (uint64, []byte, error) {
 		return 0, nil, fmt.Errorf("%w: DATAGRAM context ID: %w", errMalformedCapsule, eofIsUnexpected(err))
 	}
 	return id, v[n:], nil
+}
+
+// parseSessionEnd returns the reason in a SESSION_END value, which starts
+// with one variable-length integer. Bytes after it are ignored, so a later
+// version can add fields. An empty or truncated value gives no reason, 0.
+func parseSessionEnd(v []byte) uint64 {
+	reason, _, err := quicvarint.Parse(v)
+	if err != nil {
+		return 0
+	}
+	return reason
 }
 
 // parseAddressAssign parses an ADDRESS_ASSIGN value: a list of Request ID

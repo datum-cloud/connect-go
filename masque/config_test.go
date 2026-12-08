@@ -62,7 +62,7 @@ var invalidConfigs = []struct {
 	{"VPC with a control character", Config{Authority: "masque.example.com", VPC: "ns/n\x00et"}},
 	{"endpoint without a port", Config{Authority: "masque.example.com", VPC: "ns/net", Endpoint: "192.0.2.10"}},
 	{"endpoint with a named port", Config{Authority: "masque.example.com", VPC: "ns/net", Endpoint: "192.0.2.10:abc"}},
-	{"unknown transport", Config{Authority: "masque.example.com", VPC: "ns/net", Transport: "h4"}},
+	{"unknown transport", Config{Authority: "masque.example.com", VPC: "ns/net", HTTP: "h4"}},
 }
 
 func TestConfigInvalid(t *testing.T) {
@@ -74,7 +74,7 @@ func TestConfigInvalid(t *testing.T) {
 			if _, err := newDriver(tt.cfg); !errors.Is(err, connect.ErrInvalidConfig) {
 				t.Errorf("newDriver: err = %v, want ErrInvalidConfig", err)
 			}
-			if _, err := Dial(t.Context(), tt.cfg, TransportH2, "t"); !errors.Is(err, connect.ErrInvalidConfig) {
+			if _, err := Dial(t.Context(), tt.cfg, HTTPH2, "t"); !errors.Is(err, connect.ErrInvalidConfig) {
 				t.Errorf("Dial: err = %v, want ErrInvalidConfig", err)
 			}
 		})
@@ -84,10 +84,10 @@ func TestConfigInvalid(t *testing.T) {
 func TestConfigValid(t *testing.T) {
 	for _, cfg := range []Config{
 		{Authority: "masque.example.com", VPC: "ns/net"},
-		{Authority: "masque.example.com:8443", VPC: "ns/net", Transport: TransportH2},
+		{Authority: "masque.example.com:8443", VPC: "ns/net", HTTP: HTTPH2},
 		{Authority: "[2001:db8::10]:443", VPC: "ns/net", Endpoint: "[2001:db8::10]:443"},
 		{Authority: "[2001:db8::10]", VPC: "ns/net"},
-		{Authority: "192.0.2.10", VPC: "ns/net", Transport: TransportH3, H3Retry: -1},
+		{Authority: "192.0.2.10", VPC: "ns/net", HTTP: HTTPH3, H3Retry: -1},
 	} {
 		if _, err := cfg.withDefaults(); err != nil {
 			t.Errorf("%+v: %v", cfg, err)

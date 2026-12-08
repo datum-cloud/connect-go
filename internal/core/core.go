@@ -26,6 +26,10 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
+// ContractVersion is the Datum Connect SDK contract version this SDK meets.
+// The connect package re-exports it.
+const ContractVersion = "0.2"
+
 // Credential is what the client authenticates with: a [BearerToken]. The
 // set is closed.
 type Credential interface {
@@ -64,18 +68,32 @@ type Device = tun.Device
 
 // Driver runs the tunnel for a client. Run connects once, reports the
 // network it was assigned through r, and forwards packets between the
-// tunnel and dev until the tunnel ends or ctx is done.
+// tunnel and dev until the tunnel ends or ctx is done. clientID is the
+// client's galactic-client-id, the same for every Run of one client.
 //
 // Run returns an error wrapping [ErrCredentialRefused] when the provider
-// refused cred, [ErrRevoked] or [ErrReplaced] when it must not be retried,
-// and any other error for a failure the client retries with backoff.
+// refused cred, [ErrIncompatibleContract] when it refused the contract
+// version, a [*SessionEndedError] when the provider ended the session on
+// purpose, and any other error for a failure the client retries with
+// backoff, such as [ErrNoAssignment] or [ErrProviderStatus].
 //
 // Release stops the driver's device reader once the client's Run has
 // returned. It leaves the device open and the driver usable by a later
 // Run.
+//
+// A driver may also implement [NetworkChanger], which the client calls when
+// the host's network changed.
 type Driver interface {
-	Run(ctx context.Context, dev Device, cred Credential, r Reporter) error
+	Run(ctx context.Context, dev Device, cred Credential, clientID string, r Reporter) error
 	Release()
+}
+
+// NetworkChanger is implemented by a Driver that remembers what it learned
+// about the host's network across Runs, such as a path to skip for a while.
+// The client calls NetworkChanged when it acts on a host network change,
+// before the next Run, so the driver can forget it.
+type NetworkChanger interface {
+	NetworkChanged()
 }
 
 // Reporter is how a Driver tells the client what happened during Run.
@@ -97,8 +115,10 @@ type Reporter interface {
 	Sent(n int)
 	// Received counts one packet of n bytes delivered to the device.
 	Received(n int)
-	// Dropped counts one device packet the driver did not send, such as
-	// one from outside the assigned prefix.
+	// Dropped counts one packet the driver did not forward: a device
+	// packet from outside the assigned prefix or to a destination outside
+	// the routes, a received packet to an address outside the prefix, or
+	// one the transport's own rules drop.
 	Dropped()
 	// Logger is where the driver logs.
 	Logger() *slog.Logger
@@ -151,7 +171,76 @@ var (
 	// or dialing a MASQUE session, returns for a configuration that is
 	// incomplete or malformed. It is never retried.
 	ErrInvalidConfig = errors.New("connect: invalid configuration")
+	// ErrIncompatibleContract means the provider doesn't support the
+	// contract version this SDK meets. It is wrapped by an
+	// [*IncompatibleContractError], which carries the versions the provider
+	// supports. Client.Run returns an error wrapping it and stops.
+	ErrIncompatibleContract = errors.New("connect: the provider doesn't support this SDK's contract version")
+	// ErrNoAssignment means the provider admitted the session but assigned
+	// no IPv6 address. The client retries with backoff.
+	ErrNoAssignment = errors.New("connect: no address assignment from the provider")
+	// ErrProviderStatus is wrapped by the error of a session the provider
+	// refused with an HTTP status that no other kind covers, such as a 404
+	// for a wrong path. The client retries with backoff.
+	ErrProviderStatus = errors.New("connect: the provider refused the session")
 )
+
+// IncompatibleContractError is the error of a session whose contract
+// version the provider refused. It matches [ErrIncompatibleContract].
+type IncompatibleContractError struct {
+	// Version is the contract version the SDK sent.
+	Version string
+	// Supported lists the versions the provider supports, as it reported
+	// them. It may be empty.
+	Supported []string
+}
+
+func (e *IncompatibleContractError) Error() string {
+	return fmt.Sprintf("%v: sent %q, the provider supports %q", ErrIncompatibleContract, e.Version, e.Supported)
+}
+
+// Is reports whether target is [ErrIncompatibleContract].
+func (e *IncompatibleContractError) Is(target error) bool { return target == ErrIncompatibleContract }
+
+// Reasons a provider gives for ending a session with SESSION_END.
+const (
+	// EndNoReason is reason 0: no reason given.
+	EndNoReason uint64 = 0
+	// EndReplaced is reason 1: another client took over the connector.
+	EndReplaced uint64 = 1
+	// EndCredential is reason 2: the credential expired or was retired.
+	EndCredential uint64 = 2
+	// EndNewerSession is reason 3: a newer session of this client took over.
+	EndNewerSession uint64 = 3
+)
+
+// SessionEndedError is the error of a session the provider ended with a
+// SESSION_END capsule that the driver doesn't treat as part of a move. It
+// matches [ErrReplaced] for reason 1.
+type SessionEndedError struct {
+	// Reason is the capsule's reason: one of the End constants, or a value
+	// this SDK doesn't know.
+	Reason uint64
+}
+
+func (e *SessionEndedError) Error() string {
+	switch e.Reason {
+	case EndReplaced:
+		return "connect: the provider ended the session: another client took over the connector"
+	case EndCredential:
+		return "connect: the provider ended the session: the credential expired or was retired"
+	case EndNewerSession:
+		return "connect: the provider ended the session: a newer session of this client took over"
+	case EndNoReason:
+		return "connect: the provider ended the session"
+	}
+	return fmt.Sprintf("connect: the provider ended the session with unknown reason %d", e.Reason)
+}
+
+// Is reports whether target is [ErrReplaced] and the reason is 1.
+func (e *SessionEndedError) Is(target error) bool {
+	return target == ErrReplaced && e.Reason == EndReplaced
+}
 
 // InvalidConfig returns an error wrapping [ErrInvalidConfig] with a
 // description of the problem.

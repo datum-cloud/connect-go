@@ -52,15 +52,15 @@ func (d *driver) currentPump() *devicePump {
 	return d.pump
 }
 
-func (s *script) dialed() []Transport {
+func (s *script) dialed() []HTTP {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Transport(nil), s.calls...)
+	return append([]HTTP(nil), s.calls...)
 }
 
 func TestPacketsReadBetweenRunsReachNextRun(t *testing.T) {
-	first, second := newFakeSession(TransportH3), newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){returns(first, nil), returns(second, nil)}}
+	first, second := newFakeSession(HTTPH3), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(first, nil), returns(second, nil)}}
 	d := newTestDriver(t, Config{}, s)
 	dev, rec := newFakeDevice(), newRecorder()
 
@@ -85,11 +85,13 @@ func TestPacketsReadBetweenRunsReachNextRun(t *testing.T) {
 // writeFails is a session that is up but can't send.
 type writeFails struct{ *fakeSession }
 
-func (writeFails) WritePacket([]byte) ([]byte, error) { return nil, errors.New("stream reset") }
+func (writeFails) WritePacket([]byte) (bool, []byte, error) {
+	return false, nil, errors.New("stream reset")
+}
 
 func TestUnsentPacketGoesToNextRun(t *testing.T) {
-	broken, good := writeFails{newFakeSession(TransportH3)}, newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){returns(broken, nil), returns(good, nil)}}
+	broken, good := writeFails{newFakeSession(HTTPH3)}, newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(broken, nil), returns(good, nil)}}
 	d := newTestDriver(t, Config{}, s)
 	dev, rec := newFakeDevice(), newRecorder()
 
@@ -108,8 +110,8 @@ func TestUnsentPacketGoesToNextRun(t *testing.T) {
 }
 
 func TestDeviceFailureEndsRun(t *testing.T) {
-	sess := newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){returns(sess, nil)}}
+	sess := newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(sess, nil)}}
 	d := newTestDriver(t, Config{}, s)
 	dev, rec := newFakeDevice(), newRecorder()
 
@@ -132,8 +134,8 @@ type valueDevice struct {
 }
 
 func TestNonComparableDeviceIsANewDeviceEachRun(t *testing.T) {
-	first, second := newFakeSession(TransportH3), newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){returns(first, nil), returns(second, nil)}}
+	first, second := newFakeSession(HTTPH3), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(first, nil), returns(second, nil)}}
 	d := newTestDriver(t, Config{}, s)
 	dev, rec := valueDevice{fakeDevice: newFakeDevice(), tags: []string{"a"}}, newRecorder()
 
@@ -162,8 +164,8 @@ func TestNonComparableDeviceIsANewDeviceEachRun(t *testing.T) {
 // its Run returns: Release stops the device reader, leaves the device open,
 // and a later Run starts a new reader on the same driver.
 func TestReleaseStopsPumpAndKeepsDriver(t *testing.T) {
-	first, second := newFakeSession(TransportH3), newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){returns(first, nil), returns(second, nil)}}
+	first, second := newFakeSession(HTTPH3), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(first, nil), returns(second, nil)}}
 	d := newTestDriver(t, Config{}, s)
 	dev, rec := newFakeDevice(), newRecorder()
 
@@ -261,8 +263,8 @@ func TestCloseStopsPumpOnceDeviceCloses(t *testing.T) {
 }
 
 func TestCloseReleasesContextReaderWithoutClosingDevice(t *testing.T) {
-	sess := newFakeSession(TransportH3)
-	d := newTestDriver(t, Config{}, &script{steps: []func(Transport) (Session, error){returns(sess, nil)}})
+	sess := newFakeSession(HTTPH3)
+	d := newTestDriver(t, Config{}, &script{steps: []func(HTTP) (Session, error){returns(sess, nil)}})
 	dev, rec := packetio.New(), newRecorder()
 	defer dev.Close()
 
@@ -328,7 +330,7 @@ func TestRunAfterClose(t *testing.T) {
 	s := &script{}
 	d := newTestDriver(t, Config{}, s)
 	d.Close()
-	if err := d.Run(t.Context(), newFakeDevice(), connect.BearerToken("t"), newRecorder()); !errors.Is(err, errDriverClosed) {
+	if err := d.Run(t.Context(), newFakeDevice(), connect.BearerToken("t"), "", newRecorder()); !errors.Is(err, errDriverClosed) {
 		t.Errorf("Run after Close = %v, want errDriverClosed", err)
 	}
 	if s.count() != 0 {
@@ -337,8 +339,8 @@ func TestRunAfterClose(t *testing.T) {
 }
 
 func TestCloseEndsRun(t *testing.T) {
-	sess := newFakeSession(TransportH3)
-	d := newTestDriver(t, Config{}, &script{steps: []func(Transport) (Session, error){returns(sess, nil)}})
+	sess := newFakeSession(HTTPH3)
+	d := newTestDriver(t, Config{}, &script{steps: []func(HTTP) (Session, error){returns(sess, nil)}})
 	rec := newRecorder()
 	done := runDriver(t.Context(), d, newFakeDevice(), rec)
 	rec.waitUp(t)
@@ -359,11 +361,11 @@ func (s floodSession) ReadPacket(b []byte) (int, error) {
 	return copy(b, packet("fd20:0:ff::10", 1)), nil
 }
 
-func (s floodSession) WritePacket([]byte) ([]byte, error) {
+func (s floodSession) WritePacket([]byte) (bool, []byte, error) {
 	if s.closed() {
-		return nil, net.ErrClosed
+		return false, nil, net.ErrClosed
 	}
-	return nil, nil
+	return true, nil, nil
 }
 
 // sinkDevice reads a packet whenever asked and discards what it is given.
@@ -395,8 +397,8 @@ func (r *countingReporter) Logger() *slog.Logger {
 
 func TestNoReporterCallsAfterRunReturns(t *testing.T) {
 	for range 20 {
-		sess := floodSession{newFakeSession(TransportH3)}
-		d := newTestDriver(t, Config{}, &script{steps: []func(Transport) (Session, error){returns(sess, nil)}})
+		sess := floodSession{newFakeSession(HTTPH3)}
+		d := newTestDriver(t, Config{}, &script{steps: []func(HTTP) (Session, error){returns(sess, nil)}})
 		rep := &countingReporter{up: make(chan struct{})}
 		ctx, cancel := context.WithCancel(t.Context())
 		done := runDriver(ctx, d, sinkDevice{newFakeDevice()}, rep)
@@ -414,7 +416,7 @@ func TestNoReporterCallsAfterRunReturns(t *testing.T) {
 }
 
 func TestMoveBackRefusedCredentialEndsRun(t *testing.T) {
-	refused := &StatusError{Transport: TransportH3, Code: http.StatusForbidden}
+	refused := &StatusError{HTTP: HTTPH3, Code: http.StatusForbidden}
 	tests := []struct {
 		name    string
 		endsH2  bool
@@ -422,15 +424,15 @@ func TestMoveBackRefusedCredentialEndsRun(t *testing.T) {
 		refusal *StatusError
 	}{
 		{name: "HTTP/2 still up", refusal: refused},
-		{name: "provider ended HTTP/2", endsH2: true, wantH2: true, refusal: &StatusError{Transport: TransportH3, Code: http.StatusUnauthorized}},
+		{name: "provider ended HTTP/2", endsH2: true, wantH2: true, refusal: &StatusError{HTTP: HTTPH3, Code: http.StatusUnauthorized}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h2 := newFakeSession(TransportH2)
-			s := &script{steps: []func(Transport) (Session, error){
+			h2 := newFakeSession(HTTPH2)
+			s := &script{steps: []func(HTTP) (Session, error){
 				returns(nil, errUDPBlocked),
 				returns(h2, nil),
-				func(Transport) (Session, error) {
+				func(HTTP) (Session, error) {
 					if tt.endsH2 {
 						h2.Close()
 						time.Sleep(50 * time.Millisecond) // the end reaches Run first
@@ -461,8 +463,8 @@ func TestMoveBackRefusedCredentialEndsRun(t *testing.T) {
 }
 
 func TestReconnectSkipsHTTP3WhileItBacksOff(t *testing.T) {
-	first, second := newFakeSession(TransportH2), newFakeSession(TransportH2)
-	s := &script{steps: []func(Transport) (Session, error){
+	first, second := newFakeSession(HTTPH2), newFakeSession(HTTPH2)
+	s := &script{steps: []func(HTTP) (Session, error){
 		returns(nil, errUDPBlocked),
 		returns(first, nil),
 		returns(second, nil),
@@ -479,14 +481,14 @@ func TestReconnectSkipsHTTP3WhileItBacksOff(t *testing.T) {
 	if p := rec.waitUp(t); p.Transport != "h2" || !p.Fallback {
 		t.Errorf("Up after the reconnect = %+v, want h2 fallback", p)
 	}
-	if got, want := s.dialed(), []Transport{TransportH3, TransportH2, TransportH2}; !slices.Equal(got, want) {
+	if got, want := s.dialed(), []HTTP{HTTPH3, HTTPH2, HTTPH2}; !slices.Equal(got, want) {
 		t.Errorf("dialed %v, want %v: the reconnect must not retry HTTP/3 inside its backoff", got, want)
 	}
 }
 
 func TestHTTP3SessionEndsSkip(t *testing.T) {
-	h2, h3, again := newFakeSession(TransportH2), newFakeSession(TransportH3), newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){
+	h2, h3, again := newFakeSession(HTTPH2), newFakeSession(HTTPH3), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){
 		returns(nil, errUDPBlocked),
 		returns(h2, nil),
 		returns(h3, nil), // the move back
@@ -507,14 +509,14 @@ func TestHTTP3SessionEndsSkip(t *testing.T) {
 	if p := rec.waitUp(t); p.Transport != "h3" || p.Fallback {
 		t.Errorf("Up after the reconnect = %+v, want h3", p)
 	}
-	if got, want := s.dialed(), []Transport{TransportH3, TransportH2, TransportH3, TransportH3}; !slices.Equal(got, want) {
+	if got, want := s.dialed(), []HTTP{HTTPH3, HTTPH2, HTTPH3, HTTPH3}; !slices.Equal(got, want) {
 		t.Errorf("dialed %v, want %v", got, want)
 	}
 }
 
 func TestHTTP2EndsDuringMoveBackDial(t *testing.T) {
-	h2 := newFakeSession(TransportH2)
-	s := &script{steps: []func(Transport) (Session, error){
+	h2 := newFakeSession(HTTPH2)
+	s := &script{steps: []func(HTTP) (Session, error){
 		returns(nil, errUDPBlocked),
 		returns(h2, nil),
 		// The move back hangs: past the script's end, dials block.

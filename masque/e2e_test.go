@@ -38,7 +38,7 @@ func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard
 func pingSession(t *testing.T, sess masque.Session, seq int) {
 	t.Helper()
 	src := sess.Network().Address
-	if _, err := sess.WritePacket(masquetest.EchoRequest(src, workload, 1, seq)); err != nil {
+	if _, _, err := sess.WritePacket(masquetest.EchoRequest(src, workload, 1, seq)); err != nil {
 		t.Fatalf("WritePacket: %v", err)
 	}
 	buf := make([]byte, 65535)
@@ -55,7 +55,7 @@ func pingSession(t *testing.T, sess masque.Session, seq int) {
 
 func TestDialAssignsNetworkAndForwards(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
-	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+	for _, transport := range []masque.HTTP{masque.HTTPH3, masque.HTTPH2} {
 		t.Run(string(transport), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -72,8 +72,8 @@ func TestDialAssignsNetworkAndForwards(t *testing.T) {
 			if !slices.Equal(nw.Routes, masquetest.DefaultRoutes) {
 				t.Errorf("routes = %v, want %v", nw.Routes, masquetest.DefaultRoutes)
 			}
-			if sess.Transport() != transport {
-				t.Errorf("transport = %s, want %s", sess.Transport(), transport)
+			if sess.HTTP() != transport {
+				t.Errorf("transport = %s, want %s", sess.HTTP(), transport)
 			}
 			pingSession(t, sess, 1)
 		})
@@ -93,7 +93,7 @@ func TestDialAssignmentPolicy(t *testing.T) {
 		{"assigned address only", netip.MustParsePrefix("2001:db8:1::1/128"), false},
 		{"different prefix", netip.MustParsePrefix("2001:db8:2::/64"), false},
 	}
-	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+	for _, transport := range []masque.HTTP{masque.HTTPH3, masque.HTTPH2} {
 		for _, tt := range tests {
 			t.Run(string(transport)+"/"+tt.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -140,7 +140,7 @@ func TestDialRefusals(t *testing.T) {
 		}, "", http.StatusBadRequest},
 	}
 	for _, tt := range tests {
-		for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+		for _, transport := range []masque.HTTP{masque.HTTPH3, masque.HTTPH2} {
 			t.Run(tt.name+"/"+string(transport), func(t *testing.T) {
 				cfg := p.Config()
 				if tt.cfg != nil {
@@ -476,11 +476,11 @@ func certificateRejected(err error) bool {
 
 func TestUntrustedProviderCertificateFails(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
-	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+	for _, transport := range []masque.HTTP{masque.HTTPH3, masque.HTTPH2} {
 		t.Run(string(transport), func(t *testing.T) {
 			cfg := p.Config()
 			cfg.RootCAs = nil // the system roots, which don't hold the fixture's CA
-			cfg.Transport = transport
+			cfg.HTTP = transport
 			h := start(t, cfg, credential.Static(p.Token()))
 
 			down, _ := h.wait(t, 0, isState(connect.StateDown))
@@ -498,11 +498,11 @@ func TestUntrustedProviderCertificateFails(t *testing.T) {
 
 func TestInsecureSkipVerifyForTestingConnects(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
-	for _, transport := range []masque.Transport{masque.TransportH3, masque.TransportH2} {
+	for _, transport := range []masque.HTTP{masque.HTTPH3, masque.HTTPH2} {
 		t.Run(string(transport), func(t *testing.T) {
 			cfg := p.Config()
 			cfg.RootCAs = nil
-			cfg.Transport = transport
+			cfg.HTTP = transport
 			h := start(t, cfg.InsecureSkipVerifyForTesting(), credential.Static(p.Token()))
 			h.wait(t, 0, isState(connect.StateUp))
 		})

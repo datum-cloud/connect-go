@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,19 +47,38 @@ func ipv6Packet(size int, hopLimit byte) []byte {
 	return b
 }
 
-// testH2Session is an h2Session on a stream to a peer that hands each DATA
-// payload to the returned channel.
-func testH2Session(t *testing.T) (*h2Session, <-chan []byte) {
+// testNetwork is a network whose prefix holds testSrc and whose routes hold
+// testDst.
+func testNetwork() connect.Network {
+	return connect.Network{
+		Prefix:  netip.MustParsePrefix("fd00:0:1::/96"),
+		Address: netip.MustParseAddr("fd00:0:1::1"),
+		Routes:  []netip.Prefix{netip.MustParsePrefix("fd20::/32")},
+		MTU:     InnerMTU,
+	}
+}
+
+// testState is the snapshot of testNetwork, with a range for its route.
+func testState() *netState {
+	return &netState{
+		network: testNetwork(),
+		ranges: []ipRange{{
+			start: netip.MustParseAddr("fd20::"),
+			end:   netip.MustParseAddr("fd20:0:ffff:ffff:ffff:ffff:ffff:ffff"),
+		}},
+	}
+}
+
+// testH2Session is a tunnel over an HTTP/2 stream to a peer that hands each
+// DATA payload to the returned channel.
+func testH2Session(t *testing.T) (*tunnel, <-chan []byte) {
 	t.Helper()
 	stream, peer := openTestStream(t, t.Context(), testTiming)
 	data := make(chan []byte, 16)
 	go peer.serve(false, data)
-	return &h2Session{
-		stream:  stream,
-		done:    make(chan struct{}),
-		network: connect.Network{Prefix: netip.MustParsePrefix("fd00:0:1::/96")},                                                     // holds testSrc
-		ranges:  []ipRange{{start: netip.MustParseAddr("fd20::"), end: netip.MustParseAddr("fd20:0:ffff:ffff:ffff:ffff:ffff:ffff")}}, // holds testDst
-	}, data
+	tn := newTunnel(t.Context(), HTTPH2, &h2Carrier{stream: stream}, nil)
+	tn.state.Store(testState())
+	return tn, data
 }
 
 // sentPacket waits for the next DATAGRAM capsule the peer receives and
@@ -88,12 +106,12 @@ func sentPacket(t *testing.T, data <-chan []byte) []byte {
 func TestH2WritePacketDecrementsHopLimit(t *testing.T) {
 	s, data := testH2Session(t)
 
-	if icmp, err := s.WritePacket(ipv6Packet(100, 1)); icmp != nil || err != nil {
-		t.Fatalf("hop limit 1: icmp %x, err %v; want it dropped", icmp, err)
+	if sent, icmp, err := s.WritePacket(ipv6Packet(100, 1)); sent || icmp != nil || err != nil {
+		t.Fatalf("hop limit 1: sent %v, icmp %x, err %v; want it dropped", sent, icmp, err)
 	}
 	pkt := ipv6Packet(100, 64)
-	if icmp, err := s.WritePacket(pkt); icmp != nil || err != nil {
-		t.Fatalf("WritePacket: icmp %x, err %v", icmp, err)
+	if sent, icmp, err := s.WritePacket(pkt); !sent || icmp != nil || err != nil {
+		t.Fatalf("WritePacket: sent %v, icmp %x, err %v", sent, icmp, err)
 	}
 	got := sentPacket(t, data) // the first packet sent, so hop limit 1 wasn't
 	if got[7] != 63 {
@@ -117,12 +135,12 @@ func TestH2WritePacketEnforcesSourceAndRoutes(t *testing.T) {
 	unrouted := ipv6Packet(100, 64)
 	copy(unrouted[24:40], netip.MustParseAddr("fd30::1").AsSlice()) // no advertised route
 	for name, pkt := range map[string][]byte{"source": outside, "destination": unrouted} {
-		if reply, err := s.WritePacket(pkt); reply != nil || err != nil {
-			t.Fatalf("%s outside policy: reply %x, err %v; want it dropped", name, reply, err)
+		if sent, reply, err := s.WritePacket(pkt); sent || reply != nil || err != nil {
+			t.Fatalf("%s outside policy: sent %v, reply %x, err %v; want it dropped", name, sent, reply, err)
 		}
 	}
-	if reply, err := s.WritePacket(ipv6Packet(80, 64)); reply != nil || err != nil {
-		t.Fatalf("WritePacket: reply %x, err %v", reply, err)
+	if sent, reply, err := s.WritePacket(ipv6Packet(80, 64)); !sent || reply != nil || err != nil {
+		t.Fatalf("WritePacket: sent %v, reply %x, err %v", sent, reply, err)
 	}
 	if got := sentPacket(t, data); len(got) != 80 { // the first packet sent, so neither dropped one was
 		t.Errorf("the provider got a %d-byte packet, want 80", len(got))
@@ -134,9 +152,12 @@ func TestH2WritePacketTooBig(t *testing.T) {
 
 	pkt := ipv6Packet(maxH2Packet+100, 64)
 	orig := bytes.Clone(pkt)
-	reply, err := s.WritePacket(pkt)
+	sent, reply, err := s.WritePacket(pkt)
 	if err != nil {
 		t.Fatalf("WritePacket: %v", err)
+	}
+	if sent {
+		t.Error("a packet too big for the path counts as sent")
 	}
 	if !bytes.Equal(pkt, orig) {
 		t.Error("WritePacket changed the caller's packet")
@@ -171,7 +192,7 @@ func TestH2WritePacketTooBig(t *testing.T) {
 	}
 
 	// Nothing went to the provider; the next packet is the first it sees.
-	if _, err := s.WritePacket(ipv6Packet(80, 64)); err != nil {
+	if _, _, err := s.WritePacket(ipv6Packet(80, 64)); err != nil {
 		t.Fatal(err)
 	}
 	if got := sentPacket(t, data); len(got) != 80 {
@@ -179,29 +200,25 @@ func TestH2WritePacketTooBig(t *testing.T) {
 	}
 }
 
-// fixtureSession is an h2Session reading capsules from r.
-func fixtureSession(t *testing.T, r io.Reader) *h2Session {
+// fixtureSession is a tunnel reading capsules from r. Its network holds
+// testSrc and testDst.
+func fixtureSession(t *testing.T, r io.Reader) *tunnel {
 	t.Helper()
-	// readLoop closes the stream when it ends; this one sends its frames
+	// The tunnel closes the stream when it ends; this one sends its frames
 	// to a peer that discards them.
 	conn, peer := net.Pipe()
 	go func() { _, _ = io.Copy(io.Discard, peer) }()
 	t.Cleanup(func() { _ = peer.Close() })
 	bw := bufio.NewWriter(conn)
-	s := &h2Session{
-		stream:   &h2Stream{conn: conn, bw: bw, fr: http2.NewFramer(bw, conn), done: make(chan struct{})},
-		network:  connect.Network{Prefix: netip.MustParsePrefix("fd00:0:1::/96")}, // holds testSrc
-		packets:  make(chan []byte, 16),
-		done:     make(chan struct{}),
-		haveAddr: make(chan struct{}),
-		haveRt:   make(chan struct{}),
-	}
-	go s.readLoop(newCapsuleReader(r))
+	stream := &h2Stream{conn: conn, bw: bw, fr: http2.NewFramer(bw, conn), done: make(chan struct{})}
+	s := newTunnel(t.Context(), HTTPH2, &h2Carrier{stream: stream}, nil)
+	s.state.Store(testState())
+	go s.readCapsules(newCapsuleReader(r))
 	return s
 }
 
 // sessionErr waits for s to end and returns its error.
-func sessionErr(t *testing.T, s *h2Session) error {
+func sessionErr(t *testing.T, s *tunnel) error {
 	t.Helper()
 	select {
 	case <-s.done:
@@ -312,40 +329,6 @@ func reply(b []byte) []byte {
 	copy(b[8:24], b[24:40])
 	copy(b[24:40], src[:])
 	return b
-}
-
-// A session whose routes did not arrive within the grace period starts with
-// none, and treats the first advertisement that arrives later as the initial
-// one rather than as a change.
-func TestH2FirstRoutesAfterGraceAreInitial(t *testing.T) {
-	s := &h2Session{done: make(chan struct{}), haveRt: make(chan struct{}), lateRoutes: make(chan struct{})}
-	if err := s.finishNetwork(t.Context()); err != nil {
-		t.Fatalf("finishNetwork after the grace period: %v", err)
-	}
-	if got := s.Network().Routes; len(got) != 0 {
-		t.Fatalf("network has %d routes before any advertisement, want 0", len(got))
-	}
-	ranges := []ipRange{{start: netip.MustParseAddr("fd20::"), end: netip.MustParseAddr("fd20::ffff")}}
-	if err := s.acceptRoutes(ranges); err != nil {
-		t.Fatalf("first advertisement: %v", err)
-	}
-	if len(s.ranges) != 1 {
-		t.Errorf("recorded %d ranges, want 1", len(s.ranges))
-	}
-	if got, want := s.Network().Routes, []netip.Prefix{netip.MustParsePrefix("fd20::/112")}; !slices.Equal(got, want) {
-		t.Errorf("network routes = %v, want %v", got, want)
-	}
-	select {
-	case <-networkUpdates(s):
-	default:
-		t.Error("late routes did not announce a network update")
-	}
-	if err := s.acceptRoutes(ranges); err != nil {
-		t.Errorf("repeated advertisement: %v", err)
-	}
-	if err := s.acceptRoutes(nil); !errors.Is(err, errNetworkChanged) {
-		t.Errorf("changed advertisement: %v, want network changed", err)
-	}
 }
 
 // validICMPv6Checksum checks the ICMPv6 checksum of the IPv6 packet b.

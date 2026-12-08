@@ -28,7 +28,7 @@ func TestNewInvalidConfig(t *testing.T) {
 		{"VPC without a namespace", connect.Config{MASQUE: masque.Config{Authority: "masque.example.com", VPC: "/net"}, Credential: src}},
 		{"VPC without a name", connect.Config{MASQUE: masque.Config{Authority: "masque.example.com", VPC: "ns/"}, Credential: src}},
 		{"VPC with three parts", connect.Config{MASQUE: masque.Config{Authority: "masque.example.com", VPC: "a/b/c"}, Credential: src}},
-		{"unknown transport", connect.Config{MASQUE: masque.Config{Authority: "masque.example.com", VPC: "ns/net", Transport: "h4"}, Credential: src}},
+		{"unknown transport", connect.Config{MASQUE: masque.Config{Authority: "masque.example.com", VPC: "ns/net", HTTP: "h4"}, Credential: src}},
 		{"missing credential source", connect.Config{MASQUE: masque.Config{Authority: "masque.example.com", VPC: "ns/net"}}},
 	}
 	for _, tt := range tests {
@@ -62,7 +62,7 @@ func TestNewCompleteConfig(t *testing.T) {
 func TestNewFromMASQUEConfigOnly(t *testing.T) {
 	p := masquetest.New(t, masquetest.Options{})
 	cfg := p.Config()
-	cfg.Transport = masque.TransportH3 // HTTP/2 needs masquetest.Main
+	cfg.HTTP = masque.HTTPH3 // HTTP/2 needs masquetest.Main
 	c, err := connect.New(connect.Config{MASQUE: cfg, Credential: credential.Static(p.Token())})
 	if err != nil {
 		t.Fatal(err)

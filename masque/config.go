@@ -5,11 +5,14 @@
 package masque
 
 import (
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"net"
 	"net/netip"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,18 +24,26 @@ import (
 	connect "go.datum.net/connect-go/internal/core"
 )
 
-// Transport selects how a session reaches the provider.
-type Transport string
+// HTTP selects the HTTP version a session uses to reach the provider. It is
+// the contract's `http` setting; the contract calls the protocol itself,
+// MASQUE, the transport.
+type HTTP string
 
-// Transports a Config can ask for.
+// HTTP versions a Config can ask for. A Path's transport value is "h3" or
+// "h2", the name of the version the tunnel runs on.
 const (
-	// TransportAuto tries HTTP/3 first and falls back to HTTP/2.
-	TransportAuto Transport = "auto"
-	// TransportH3 is CONNECT-IP over HTTP/3 with HTTP Datagrams.
-	TransportH3 Transport = "h3"
-	// TransportH2 is CONNECT-IP over HTTP/2 Extended CONNECT with capsules.
-	TransportH2 Transport = "h2"
+	// HTTPAuto tries HTTP/3 first and falls back to HTTP/2.
+	HTTPAuto HTTP = "auto"
+	// HTTPH3 is CONNECT-IP over HTTP/3 with HTTP Datagrams.
+	HTTPH3 HTTP = "h3"
+	// HTTPH2 is CONNECT-IP over HTTP/2 Extended CONNECT with capsules.
+	HTTPH2 HTTP = "h2"
 )
+
+// H3RetryOff is the value of [Config.H3Retry] that turns the move back to
+// HTTP/3 off. It is the contract's h3Retry of 0, which Go's zero value can't
+// spell because it means the default.
+const H3RetryOff time.Duration = -1
 
 // templatePath is the provider's scope-free URI template path.
 const templatePath = "/.well-known/masque/ip/*/*/"
@@ -67,19 +78,81 @@ type Config struct {
 	// AssignmentPolicy optionally limits the provider's IPv6 assignment.
 	// A nil policy trusts the provider's assignment.
 	AssignmentPolicy *AssignmentPolicy
-	// Transport selects HTTP/3, HTTP/2 or both. Empty means TransportAuto.
-	Transport Transport
+	// HTTP selects HTTP/3, HTTP/2 or both. Empty means HTTPAuto.
+	HTTP HTTP
 	// DialTimeout bounds one connection attempt. Zero means 15 s.
 	DialTimeout time.Duration
 	// H3Retry is how long a tunnel that fell back to HTTP/2 waits before it
 	// tries to move back to HTTP/3, without a reconnect. The wait doubles
-	// after every failed attempt, up to 15 minutes, and starts over once an
-	// HTTP/3 session comes up. Zero means 30 s; a negative value turns
-	// moving back off. It applies only with TransportAuto.
+	// after every failed attempt, up to 15 minutes or H3Retry if that is
+	// longer, and starts over once an HTTP/3 session comes up or the host's
+	// network changes. Zero means 30 s; [H3RetryOff] turns moving back off,
+	// and any other negative value is invalid. It applies only with HTTPAuto.
 	H3Retry time.Duration
 
 	// insecureSkipVerify is set only by InsecureSkipVerifyForTesting.
 	insecureSkipVerify bool
+	// clientID is the galactic-client-id, which a Client sets so that every
+	// session it opens carries the same one.
+	clientID string
+}
+
+// withClientID returns a copy of c that sends id as its galactic-client-id.
+func (c Config) withClientID(id string) Config {
+	c.clientID = id
+	return c
+}
+
+// requestHeader returns the headers every session request carries besides
+// its pseudo-headers, whatever the HTTP version, with lower-case names as
+// HTTP/2 and HTTP/3 send them.
+func (c Config) requestHeader(credential string) map[string]string {
+	h := map[string]string{
+		"capsule-protocol":          "?1",
+		"authorization":             "Bearer " + credential,
+		"galactic-vpc":              c.VPC,
+		"galactic-contract-version": connect.ContractVersion,
+		"galactic-client-id":        c.clientID,
+	}
+	if v := sdkVersion(); v != "" {
+		h["galactic-sdk-version"] = v
+	}
+	return h
+}
+
+// newClientID returns a random galactic-client-id: 16 random bytes in
+// unpadded base64url, 22 characters.
+func newClientID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // crypto/rand doesn't fail
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:])
+}
+
+// sdkVersion is the build version of connect-go in the running binary, as
+// the module system recorded it, or "" when there is none, as in a build
+// from a working tree. It names the build for the provider's diagnostics
+// and never affects compatibility.
+func sdkVersion() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	const path = "go.datum.net/connect-go"
+	v := ""
+	if bi.Main.Path == path {
+		v = bi.Main.Version
+	}
+	for _, d := range bi.Deps {
+		if d.Path == path {
+			v = d.Version
+		}
+	}
+	if v == "(devel)" {
+		return ""
+	}
+	return v
 }
 
 // InsecureSkipVerifyForTesting returns a copy of c that does not verify the
@@ -100,7 +173,8 @@ type AssignmentPolicy struct {
 	AllowedPrefixes []netip.Prefix
 }
 
-// Defaults and bounds for Config.H3Retry.
+// Defaults and bounds for Config.H3Retry. HTTP/3 is also skipped for
+// defaultH3Retry after it fails when moving back is off.
 const (
 	defaultH3Retry = 30 * time.Second
 	maxH3Retry     = 15 * time.Minute
@@ -150,18 +224,24 @@ func (c Config) withDefaults() (Config, error) {
 		}
 		c.ServerName = strings.Trim(c.ServerName, "[]")
 	}
-	switch c.Transport {
+	switch c.HTTP {
 	case "":
-		c.Transport = TransportAuto
-	case TransportAuto, TransportH3, TransportH2:
+		c.HTTP = HTTPAuto
+	case HTTPAuto, HTTPH3, HTTPH2:
 	default:
-		return c, connect.InvalidConfig("masque: unknown transport %q, want auto, h3 or h2", c.Transport)
+		return c, connect.InvalidConfig("masque: unknown HTTP version %q, want auto, h3 or h2", c.HTTP)
 	}
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = 15 * time.Second
 	}
-	if c.H3Retry == 0 {
+	switch {
+	case c.H3Retry == 0:
 		c.H3Retry = defaultH3Retry
+	case c.H3Retry < 0 && c.H3Retry != H3RetryOff:
+		return c, connect.InvalidConfig("masque: H3Retry %v is negative; use H3RetryOff to turn moving back off", c.H3Retry)
+	}
+	if c.clientID == "" {
+		c.clientID = newClientID()
 	}
 	return c, nil
 }

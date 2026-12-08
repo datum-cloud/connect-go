@@ -32,7 +32,7 @@ func ExampleDial() {
 	sess, err := masque.Dial(ctx, masque.Config{
 		Authority: "masque.example.net",
 		VPC:       "tenant-ns/prod",
-	}, masque.TransportH3, "bearer-token")
+	}, masque.HTTPH3, "bearer-token")
 	if err != nil {
 		log.Fatal(err)
 	}

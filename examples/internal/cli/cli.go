@@ -31,7 +31,7 @@ type Flags struct {
 	VPC            string
 	CredentialFile string
 	CredentialEnv  string
-	Transport      string
+	HTTP           string
 	H3Retry        string
 	LogLevel       string
 }
@@ -61,10 +61,10 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 		"file holding the credential or the grant JSON, reread on every connect ($MASQUE_CREDENTIAL_FILE)")
 	fs.StringVar(&f.CredentialEnv, "credential-env", "MASQUE_CREDENTIAL",
 		"environment variable holding the credential or the grant JSON, when no file is given")
-	fs.StringVar(&f.Transport, "transport", env("MASQUE_TRANSPORT", "auto"),
-		"auto, h3 or h2 ($MASQUE_TRANSPORT)")
+	fs.StringVar(&f.HTTP, "http", env("MASQUE_HTTP", "auto"),
+		"the HTTP version: auto, h3 or h2 ($MASQUE_HTTP)")
 	fs.StringVar(&f.H3Retry, "h3-retry", env("MASQUE_H3_RETRY", ""),
-		"after falling back to HTTP/2, wait this long before moving back to HTTP/3; default 30s, negative turns it off ($MASQUE_H3_RETRY)")
+		"after falling back to HTTP/2, wait this long before moving back to HTTP/3; default 30s, 0 turns it off ($MASQUE_H3_RETRY)")
 	fs.StringVar(&f.LogLevel, "log-level", env("MASQUE_LOG_LEVEL", "info"),
 		"debug, info, warn or error ($MASQUE_LOG_LEVEL)")
 }
@@ -85,11 +85,16 @@ func (f *Flags) Settings() (Settings, error) {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
+	// Empty keeps the default. Zero, as the contract's h3Retry says, or a
+	// negative duration turns moving back off.
 	var h3Retry time.Duration
 	if f.H3Retry != "" {
 		var err error
 		if h3Retry, err = time.ParseDuration(f.H3Retry); err != nil {
 			return Settings{}, fmt.Errorf("-h3-retry: %w", err)
+		}
+		if h3Retry <= 0 {
+			h3Retry = masque.H3RetryOff
 		}
 	}
 
@@ -132,7 +137,7 @@ func (f *Flags) Settings() (Settings, error) {
 			ServerName:  f.ServerName,
 			RootCAs:     roots,
 			VPC:         vpc,
-			Transport:   masque.Transport(strings.ToLower(f.Transport)),
+			HTTP:        masque.HTTP(strings.ToLower(f.HTTP)),
 			DialTimeout: 15 * time.Second,
 			H3Retry:     h3Retry,
 		},

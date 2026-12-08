@@ -41,8 +41,8 @@ Every flag also reads an environment variable.
 | `-vpc`             | `MASQUE_VPC`             | `Galactic-VPC` selector, `namespace/name`. Default: the `vpc` field of the grant JSON, so it's needed only for a bare credential or to override the grant |
 | `-credential-file` | `MASQUE_CREDENTIAL_FILE` | File with the credential, or the JSON `grant create` prints                                                                                               |
 |                    | `MASQUE_CREDENTIAL`      | The credential or grant JSON, when there's no file                                                                                                        |
-| `-transport`       | `MASQUE_TRANSPORT`       | `auto` (default), `h3` or `h2`                                                                                                                            |
-| `-h3-retry`        | `MASQUE_H3_RETRY`        | After falling back to HTTP/2, how long to wait before moving back to HTTP/3 without a reconnect. Default `30s`; a negative value turns it off (tunnel only) |
+| `-http`            | `MASQUE_HTTP`            | `auto` (default), `h3` or `h2`                                                                                                                            |
+| `-h3-retry`        | `MASQUE_H3_RETRY`        | After falling back to HTTP/2, how long to wait before moving back to HTTP/3 without a reconnect. Default `30s`; `0` turns it off (tunnel only) |
 | `-log-level`       | `MASQUE_LOG_LEVEL`       | `debug`, `info` (default), `warn` or `error`                                                                                                              |
 | `-tun`             | `MASQUE_TUN`             | TUN interface name, default `masque0` (tunnel only)                                                                                                       |
 | `-allow-address`   | `MASQUE_ALLOWED_ADDRESSES` | Comma-separated IPv6 prefixes that can contain the full client assignment (tunnel only). |

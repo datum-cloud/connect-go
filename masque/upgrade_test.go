@@ -26,14 +26,16 @@ var testPrefix = netip.MustParsePrefix("fd00:0:1::/96")
 
 // fakeSession is a Session whose packets travel through channels.
 type fakeSession struct {
-	transport Transport
+	transport HTTP
 	toClient  chan []byte // what the provider sends
 	toServer  chan []byte // what the client sent
 	done      chan struct{}
 	once      sync.Once
+	mu        sync.Mutex
+	err       error // why the session ended, when it wasn't Close
 }
 
-func newFakeSession(t Transport) *fakeSession {
+func newFakeSession(t HTTP) *fakeSession {
 	return &fakeSession{
 		transport: t,
 		toClient:  make(chan []byte, 16),
@@ -47,25 +49,49 @@ func (s *fakeSession) ReadPacket(b []byte) (int, error) {
 	case p := <-s.toClient:
 		return copy(b, p), nil
 	case <-s.done:
-		return 0, net.ErrClosed
+		return 0, s.endErr()
 	}
 }
 
-func (s *fakeSession) WritePacket(b []byte) ([]byte, error) {
+// endWith ends the session with err, as the provider's SESSION_END or a
+// reset would; the session's reads then fail with it.
+func (s *fakeSession) endWith(err error) {
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.err = err
+		s.mu.Unlock()
+		close(s.done)
+	})
+}
+
+func (s *fakeSession) endErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	return net.ErrClosed
+}
+
+func (s *fakeSession) WritePacket(b []byte) (bool, []byte, error) {
 	select {
 	case <-s.done:
-		return nil, net.ErrClosed
+		return false, nil, net.ErrClosed
 	default:
 	}
+	// A real session sends only packets from its prefix, and drops the rest.
+	if !sourcedFrom(b, testPrefix) {
+		return false, nil, nil
+	}
 	s.toServer <- append([]byte(nil), b...)
-	return nil, nil
+	return true, nil, nil
 }
 
 func (s *fakeSession) Network() connect.Network {
 	return connect.Network{Prefix: testPrefix, Address: testPrefix.Addr().Next(), MTU: InnerMTU}
 }
 
-func (s *fakeSession) Transport() Transport { return s.transport }
+func (s *fakeSession) HTTP() HTTP { return s.transport }
 
 // Close ends the session, as the client closing it or the provider ending
 // it would.
@@ -182,14 +208,14 @@ func (r *recorder) waitUp(t *testing.T) connect.Path {
 // ends.
 type script struct {
 	mu    sync.Mutex
-	steps []func(Transport) (Session, error)
-	calls []Transport
+	steps []func(HTTP) (Session, error)
+	calls []HTTP
 }
 
-func (s *script) dial(ctx context.Context, _ Config, t Transport, _ string) (Session, error) {
+func (s *script) dial(ctx context.Context, _ Config, t HTTP, _ string) (Session, error) {
 	s.mu.Lock()
 	s.calls = append(s.calls, t)
-	var step func(Transport) (Session, error)
+	var step func(HTTP) (Session, error)
 	if len(s.steps) > 0 {
 		step, s.steps = s.steps[0], s.steps[1:]
 	}
@@ -207,8 +233,8 @@ func (s *script) count() int {
 	return len(s.calls)
 }
 
-func returns(sess Session, err error) func(Transport) (Session, error) {
-	return func(Transport) (Session, error) { return sess, err }
+func returns(sess Session, err error) func(HTTP) (Session, error) {
+	return func(HTTP) (Session, error) { return sess, err }
 }
 
 var errUDPBlocked = errors.New("QUIC handshake timed out")
@@ -227,13 +253,13 @@ func newTestDriver(t *testing.T, cfg Config, s *script) *driver {
 // runDriver starts d.Run and returns a channel with its result.
 func runDriver(ctx context.Context, d *driver, dev connect.Device, r connect.Reporter) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- d.Run(ctx, dev, connect.BearerToken("t"), r) }()
+	go func() { done <- d.Run(ctx, dev, connect.BearerToken("t"), "", r) }()
 	return done
 }
 
 func TestMovesBackToHTTP3WithoutReconnect(t *testing.T) {
-	h2, h3 := newFakeSession(TransportH2), newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){
+	h2, h3 := newFakeSession(HTTPH2), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){
 		returns(nil, errUDPBlocked), // the first HTTP/3 attempt
 		returns(h2, nil),            // the fallback
 		returns(h3, nil),            // the move back
@@ -269,8 +295,8 @@ func TestMovesBackToHTTP3WithoutReconnect(t *testing.T) {
 }
 
 func TestFailedMoveKeepsHTTP2AndBacksOff(t *testing.T) {
-	h2 := newFakeSession(TransportH2)
-	s := &script{steps: []func(Transport) (Session, error){
+	h2 := newFakeSession(HTTPH2)
+	s := &script{steps: []func(HTTP) (Session, error){
 		returns(nil, errUDPBlocked),
 		returns(h2, nil),
 		returns(nil, errUDPBlocked), // the move back fails before admission
@@ -301,11 +327,11 @@ func TestFailedMoveKeepsHTTP2AndBacksOff(t *testing.T) {
 }
 
 func TestProviderEndsHTTP2DuringSuccessfulMove(t *testing.T) {
-	h2, h3 := newFakeSession(TransportH2), newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){
+	h2, h3 := newFakeSession(HTTPH2), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){
 		returns(nil, errUDPBlocked),
 		returns(h2, nil),
-		func(Transport) (Session, error) {
+		func(HTTP) (Session, error) {
 			// The provider ends the old session as it admits the new one.
 			h2.Close()
 			time.Sleep(10 * time.Millisecond)
@@ -328,14 +354,14 @@ func TestProviderEndsHTTP2DuringSuccessfulMove(t *testing.T) {
 }
 
 func TestProviderEndsHTTP2AndMoveFails(t *testing.T) {
-	h2 := newFakeSession(TransportH2)
-	s := &script{steps: []func(Transport) (Session, error){
+	h2 := newFakeSession(HTTPH2)
+	s := &script{steps: []func(HTTP) (Session, error){
 		returns(nil, errUDPBlocked),
 		returns(h2, nil),
-		func(Transport) (Session, error) {
+		func(HTTP) (Session, error) {
 			// Admitted, which ended HTTP/2, then the MTU probe failed.
 			h2.Close()
-			return nil, &StatusError{Transport: TransportH3, Code: http.StatusServiceUnavailable}
+			return nil, &StatusError{HTTP: HTTPH3, Code: http.StatusServiceUnavailable}
 		},
 	}}
 	d := newTestDriver(t, Config{H3Retry: 5 * time.Millisecond}, s)
@@ -366,19 +392,19 @@ func TestNoMoveBackWhenForcedOrDisabled(t *testing.T) {
 	tests := []struct {
 		name      string
 		cfg       Config
-		steps     []func(Transport) (Session, error)
+		steps     []func(HTTP) (Session, error)
 		wantDials int
 	}{
 		{
 			name:      "HTTP/2 forced",
-			cfg:       Config{Transport: TransportH2, H3Retry: time.Millisecond},
-			steps:     []func(Transport) (Session, error){returns(newFakeSession(TransportH2), nil)},
+			cfg:       Config{HTTP: HTTPH2, H3Retry: time.Millisecond},
+			steps:     []func(HTTP) (Session, error){returns(newFakeSession(HTTPH2), nil)},
 			wantDials: 1,
 		},
 		{
 			name:      "moving back off",
 			cfg:       Config{H3Retry: -1},
-			steps:     []func(Transport) (Session, error){returns(nil, errUDPBlocked), returns(newFakeSession(TransportH2), nil)},
+			steps:     []func(HTTP) (Session, error){returns(nil, errUDPBlocked), returns(newFakeSession(HTTPH2), nil)},
 			wantDials: 2,
 		},
 	}
@@ -398,8 +424,8 @@ func TestNoMoveBackWhenForcedOrDisabled(t *testing.T) {
 }
 
 func TestSessionEndWithoutMoveEndsRun(t *testing.T) {
-	h3 := newFakeSession(TransportH3)
-	s := &script{steps: []func(Transport) (Session, error){returns(h3, nil)}}
+	h3 := newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(h3, nil)}}
 	d := newTestDriver(t, Config{}, s)
 	rec := newRecorder()
 	done := runDriver(t.Context(), d, newFakeDevice(), rec)

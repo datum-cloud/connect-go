@@ -26,22 +26,22 @@ func TestRefusalsMapToErrors(t *testing.T) {
 		// want is the error Run returns; nil means the client falls back
 		// to HTTP/2 and comes up.
 		want     func(error) bool
-		wantDial []Transport
+		wantDial []HTTP
 	}{
-		{http.StatusUnauthorized, isCredentialRefused, []Transport{TransportH3}},
-		{http.StatusForbidden, isCredentialRefused, []Transport{TransportH3}},
-		{http.StatusBadRequest, isStatus(http.StatusBadRequest), []Transport{TransportH3}},
-		{http.StatusNotFound, isStatus(http.StatusNotFound), []Transport{TransportH3}},
-		{http.StatusMisdirectedRequest, isStatus(http.StatusMisdirectedRequest), []Transport{TransportH3}},
-		{http.StatusServiceUnavailable, nil, []Transport{TransportH3, TransportH2}},
-		{http.StatusInternalServerError, nil, []Transport{TransportH3, TransportH2}},
-		{http.StatusBadGateway, nil, []Transport{TransportH3, TransportH2}},
+		{http.StatusUnauthorized, isCredentialRefused, []HTTP{HTTPH3}},
+		{http.StatusForbidden, isCredentialRefused, []HTTP{HTTPH3}},
+		{http.StatusBadRequest, isStatus(http.StatusBadRequest), []HTTP{HTTPH3}},
+		{http.StatusNotFound, isStatus(http.StatusNotFound), []HTTP{HTTPH3}},
+		{http.StatusMisdirectedRequest, isStatus(http.StatusMisdirectedRequest), []HTTP{HTTPH3}},
+		{http.StatusServiceUnavailable, nil, []HTTP{HTTPH3, HTTPH2}},
+		{http.StatusInternalServerError, nil, []HTTP{HTTPH3, HTTPH2}},
+		{http.StatusBadGateway, nil, []HTTP{HTTPH3, HTTPH2}},
 	}
 	for _, tt := range tests {
 		t.Run(strconv.Itoa(tt.code), func(t *testing.T) {
-			h2 := newFakeSession(TransportH2)
-			s := &script{steps: []func(Transport) (Session, error){
-				returns(nil, &StatusError{Transport: TransportH3, Code: tt.code}),
+			h2 := newFakeSession(HTTPH2)
+			s := &script{steps: []func(HTTP) (Session, error){
+				returns(nil, &StatusError{HTTP: HTTPH3, Code: tt.code}),
 				returns(h2, nil),
 			}}
 			d := newTestDriver(t, Config{H3Retry: -1}, s)
@@ -87,11 +87,11 @@ func (r *dropCounter) Logger() *slog.Logger { return slog.New(slog.NewTextHandle
 // packet whose source is outside the assigned prefix isn't sent, is counted
 // as dropped, and doesn't end the session.
 func TestSourceOutsidePrefixIsDroppedAndCounted(t *testing.T) {
-	for _, transport := range []Transport{TransportH3, TransportH2} {
+	for _, transport := range []HTTP{HTTPH3, HTTPH2} {
 		t.Run(string(transport), func(t *testing.T) {
 			sess := newFakeSession(transport)
-			s := &script{steps: []func(Transport) (Session, error){returns(sess, nil)}}
-			d := newTestDriver(t, Config{Transport: transport, H3Retry: -1}, s)
+			s := &script{steps: []func(HTTP) (Session, error){returns(sess, nil)}}
+			d := newTestDriver(t, Config{HTTP: transport, H3Retry: -1}, s)
 			dev, rec := newFakeDevice(), &dropCounter{recorder: newRecorder()}
 			done := runDriver(t.Context(), d, dev, rec)
 			rec.waitUp(t)
@@ -102,12 +102,8 @@ func TestSourceOutsidePrefixIsDroppedAndCounted(t *testing.T) {
 			if got := sess.sent(t); got[40] != 3 {
 				t.Errorf("the session got packet %d, want only 3", got[40])
 			}
-			if got := rec.dropped.Load(); got != 2 {
-				t.Errorf("dropped = %d, want 2", got)
-			}
-			if got := rec.sent.Load(); got != 1 {
-				t.Errorf("sent = %d, want 1", got)
-			}
+			// The driver counts a packet after the session took it.
+			waitFor(t, "the counts", func() bool { return rec.dropped.Load() == 2 && rec.sent.Load() == 1 })
 			if sess.closed() {
 				t.Error("dropping a packet ended the session")
 			}
