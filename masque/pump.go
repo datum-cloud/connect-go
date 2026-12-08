@@ -9,6 +9,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"time"
 
 	connect "go.datum.net/connect-go/internal/core"
 )
@@ -18,22 +19,29 @@ import (
 // takes over.
 const pumpQueue = 64
 
+// releaseWait bounds how long stop waits for an interrupted Read to
+// return. An interruptible device's Read returns at once; the bound only
+// keeps a device whose File isn't the one its Read reads from, say, from
+// holding up the end of a Run. A variable so tests can lengthen it.
+var releaseWait = time.Second
+
 // errDriverClosed is what Run returns once Close was called.
 var errDriverClosed = errors.New("masque: the driver is closed")
 
 // devicePump reads one device for as long as it stays open and hands each
 // packet to whichever Run is current.
 //
-// A device read can't be interrupted, so a reader per Run would outlive its
-// Run blocked in Read, and take and drop the first packet the host sends
-// after a reconnect. One reader per device, kept by the driver across
-// Runs, loses nothing: packets read between Runs wait for the next one.
+// One reader per device, kept by the driver across Runs, loses nothing:
+// packets read during a reconnect wait for the next Run instead of being
+// read and dropped by a reader left over from the last one.
 //
-// The reader stops when the device fails or the pump is stopped. A stopped
-// pump that is blocked in Read exits once that Read returns, which closing
-// the device makes it do. A device with a ReadContext method, such as a
-// packetio.Device, is read through it instead, and stopping the pump ends
-// that read at once, leaving the device open and its next packet unread.
+// The reader stops when the device fails or the pump is stopped. Stopping
+// the pump interrupts a Read in progress, and returns once the reader has
+// exited, when the device offers a way to do that; see [interruptFor]. The
+// device stays open and its next packet stays unread, for whoever reads it
+// next. A device that offers none can't have its Read interrupted: the
+// stopped reader exits once that Read returns, which closing the device
+// makes it do, and drops the packets the Read returned.
 type devicePump struct {
 	dev     connect.Device
 	ctx     context.Context    // ends when the pump stops
@@ -48,12 +56,52 @@ type devicePump struct {
 	done     chan struct{} // closed once the device fails; err is set first
 	exited   chan struct{} // closed once the reader goroutine returned
 	err      error
+	// interrupt ends a Read in progress, and reset undoes what interrupt
+	// did to the device; both are nil for a device that can't be
+	// interrupted.
+	interrupt func()
+	reset     func()
 }
 
 // contextReader is a device whose read can be ended: ReadContext is Read
 // that returns ctx's error, without taking a packet, once ctx ends.
 type contextReader interface {
 	ReadContext(ctx context.Context, bufs [][]byte, sizes []int, offset int) (int, error)
+}
+
+// deadlineReader is a device whose blocked Read returns, with an error,
+// once the read deadline passes, as a net.Conn's does.
+type deadlineReader interface {
+	SetReadDeadline(t time.Time) error
+}
+
+// interruptFor returns how to end a Read of dev in progress, and how to put
+// dev back as it was afterwards, or ok false when dev offers no way to end
+// one. In order of preference, dev may:
+//
+//   - have a ReadContext method (a [contextReader]), such as a
+//     packetio.Device: canceling the pump's context ends the Read;
+//   - have a SetReadDeadline method (a [deadlineReader]); or
+//   - return from File an *os.File whose read deadline can be set, which is
+//     a non-blocking descriptor in Go's poller, as every device from
+//     tun.Create or tun.FromFD on Linux, macOS and the BSDs returns.
+//
+// For the last two, a read deadline in the past ends the Read, and the
+// deadline is cleared once the reader has exited. Checking that a deadline
+// can be set clears any deadline the caller left on dev.
+func interruptFor(dev connect.Device, cancel context.CancelFunc) (interrupt, reset func(), ok bool) {
+	if _, ok := dev.(contextReader); ok {
+		return cancel, func() {}, true
+	}
+	var set func(time.Time) error
+	if dr, ok := dev.(deadlineReader); ok && dr.SetReadDeadline(time.Time{}) == nil {
+		set = dr.SetReadDeadline
+	} else if f := dev.File(); f != nil && f.SetReadDeadline(time.Time{}) == nil {
+		set = f.SetReadDeadline
+	} else {
+		return nil, nil, false
+	}
+	return func() { _ = set(time.Unix(1, 0)) }, func() { _ = set(time.Time{}) }, true
 }
 
 func newDevicePump(dev connect.Device) *devicePump {
@@ -67,6 +115,9 @@ func newDevicePump(dev connect.Device) *devicePump {
 		stopped:  make(chan struct{}),
 		done:     make(chan struct{}),
 		exited:   make(chan struct{}),
+	}
+	if interrupt, reset, ok := interruptFor(dev, cancel); ok {
+		p.interrupt, p.reset = interrupt, reset
 	}
 	go p.run()
 	return p
@@ -122,14 +173,31 @@ func (p *devicePump) run() {
 	}
 }
 
-// stop makes the reader exit after its current Read, or at once when it
-// waits to hand over a packet or reads a contextReader. It is the pump's
-// single release point and is idempotent. Packets the pump already holds
-// are discarded.
+// stop makes the reader exit. It is the pump's single release point and is
+// idempotent. Packets the pump already holds are discarded.
+//
+// For a device that can be interrupted, stop ends the Read in progress and
+// returns once the reader has exited, so nothing the host sends afterwards
+// is read by this pump; it waits up to releaseWait for that. For any other
+// device the reader exits after its current Read returns, or at once when
+// it waits to hand over a packet.
 func (p *devicePump) stop() {
 	p.stopOnce.Do(func() {
 		close(p.stopped)
 		p.cancel()
+		if p.interrupt == nil {
+			return
+		}
+		p.interrupt()
+		select {
+		case <-p.exited:
+			// Only now is no Read left for a cleared deadline to
+			// leave blocked.
+			p.reset()
+		case <-time.After(releaseWait):
+			// The Read didn't end. Leave the deadline for the next
+			// pump to clear.
+		}
 	})
 }
 

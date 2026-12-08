@@ -19,11 +19,10 @@
 // Run. Only [Device.Close] ends it.
 //
 // The client's driver reads the device ahead of the tunnel, so packets
-// sent during a reconnect wait for the next tunnel. It keeps reading after
-// the client's Run returns, until the driver is closed or runs again;
-// closing it releases the device at once. Packets the driver already read
-// by then, up to 65, are discarded. Packets still in the device's queue
-// stay there for the next reader.
+// sent during a reconnect wait for the next tunnel. It stops reading
+// before the client's Run returns, through [Device.ReadContext]. Packets
+// the driver already read by then, up to 65, are discarded. Packets still
+// in the device's queue stay there for the next reader.
 package packetio
 
 import (

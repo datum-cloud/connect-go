@@ -64,6 +64,13 @@ func (t BearerToken) equal(c Credential) bool {
 // Device is the host side of a tunnel: a TUN interface. It is the
 // wireguard-go library's tun.Device, which reads and writes batches at an
 // offset that leaves room for TUN offload headers.
+//
+// A driver ends its reads of a device when its run ends, through the first
+// of these the device offers: a method ReadContext(ctx, bufs, sizes,
+// offset) that returns ctx's error once ctx ends, a method
+// SetReadDeadline(time.Time) error, or a File whose read deadline can be
+// set, which takes a non-blocking descriptor. A device with none of them
+// is read until its current Read returns.
 type Device = tun.Device
 
 // Driver runs the tunnel for a client. Run connects once, reports the
@@ -84,7 +91,8 @@ type Device = tun.Device
 //
 // Release stops the driver's device reader once the client's Run has
 // returned. It leaves the device open and the driver usable by a later
-// Run.
+// Run. For a device whose Read can be ended, as [Device] describes,
+// Release returns only once the reader has stopped reading.
 //
 // A driver may also implement [NetworkChanger], which the client calls when
 // the host's network changed.

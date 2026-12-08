@@ -47,7 +47,8 @@ type dialFunc func(ctx context.Context, cfg Config, h HTTP, token string) (Sessi
 // outlives each Run so that packets read during a reconnect reach the next
 // Run instead of being dropped. The Client calls Release once its own Run
 // returns, to stop that reader; the device itself stays open and is the
-// caller's to close. Release frees the reader of a packetio.Device at once.
+// caller's to close. Release ends the reader's Read in progress when the
+// device supports that, as connect.Device describes.
 type driver struct {
 	cfg     Config
 	dial    dialFunc
@@ -89,9 +90,14 @@ func newDriver(cfg Config) (*driver, error) {
 
 // Release stops the device reader and releases the packets it holds,
 // leaving the device open and the driver usable: the next Run starts a new
-// reader. A reader blocked in a device Read exits once that Read returns,
-// which closing the device makes it do; a device with a ReadContext method,
-// such as a packetio.Device, is released at once.
+// reader.
+//
+// When the device's Read can be ended, as connect.Device describes for a
+// device with a ReadContext or SetReadDeadline method or a pollable File,
+// Release ends the Read in progress and returns once the reader has
+// exited, so the reader reads nothing the host sends afterwards. It waits
+// for that up to a second. Any other device's reader exits only once its
+// current Read returns, which closing the device makes it do.
 func (d *driver) Release() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
