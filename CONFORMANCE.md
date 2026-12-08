@@ -128,7 +128,7 @@ Conformance section allows.
 | MASQUE-11 | The provider ending HTTP/2 with reason 3 during a successful move loses no tunnel | Covered | `masque.TestProviderEndsHTTP2DuringSuccessfulMove` |
 | MASQUE-12 | The provider ending HTTP/2 when the move fails leads to a reconnect with backoff | Covered | `masque.TestProviderEndsHTTP2AndMoveFails`, `masque.TestHTTP2EndsDuringMoveBackDial` |
 | MASQUE-13 | The provider ending the session without a `SESSION_END`, over HTTP/3 or HTTP/2, leads to a reconnect with backoff | Covered | `masque.TestReconnectsAfterProviderEndsSession`, `masque.TestSessionEndWithoutReplacementReconnects` |
-| MASQUE-14 | An idle session stays up, and a provider that stops answering at the transport level for 30 seconds ends it, over HTTP/3 and HTTP/2 | Covered | `masque.TestH2PingsKeepStreamAlive`, `masque.TestH2SilentPeerFailsStream`, `masque.TestH3IdleSessionSettings` |
+| MASQUE-14 | An idle session stays up, and a provider that stops answering at the transport level for 30 seconds ends it, over HTTP/3 and HTTP/2 | Covered | `masque.TestH2PingsKeepStreamAlive`, `masque.TestH2SilentPeerFailsStream`, `masque.TestH3KeepAliveHoldsIdleSession`, `masque.TestH3SilentProviderEndsSessionAndReconnects`, `masque.TestH3IdleSessionSettings` |
 | MASQUE-15 | The hop limit is decremented, and a packet that would reach zero is dropped and counted | Covered | `masque.TestHopLimitOverBothTransports`, `masque.TestH2WritePacketDecrementsHopLimit`, `masque.TestTunnelWriteDoesNotChangeThePacket` |
 | MASQUE-16 | A packet too large for the path is answered with Packet Too Big | Covered | `masque.TestPacketTooBigOverBothTransports`, `masque.TestH2WritePacketTooBig` |
 | MASQUE-17 | Device packets with a source outside the prefix are dropped and counted | Covered | `masque.TestSourceOutsidePrefixIsDroppedAndCounted`, `masque.TestH2WritePacketEnforcesSourceAndRoutes` |
@@ -144,8 +144,13 @@ Conformance section allows.
 | MASQUE-27 | A session that assigns no IPv6 prefix within the wait reports `down` with `NoAssignment` and retries with backoff | Covered | `connect.TestNoAssignmentAndProviderStatusAreRetried`, `masque.TestNoAssignmentRetries`, `masque.TestTunnelAwaitNetworkWithoutAssignment` |
 
 MASQUE-14: HTTP/3 keeps an idle session alive with QUIC keep-alives and ends
-it after the QUIC idle timeout, which `masque.TestH3IdleSessionSettings`
-checks without waiting out the 30-second timeout.
+it after the QUIC idle timeout. With the timers shortened,
+`masque.TestH3KeepAliveHoldsIdleSession` idles a session through a UDP relay
+for several idle timeouts and still gets a reply with no reconnect, and
+`masque.TestH3SilentProviderEndsSessionAndReconnects` drops every datagram
+at the relay and sees the session end and the client reconnect.
+`masque.TestH3IdleSessionSettings` checks the production 30-second idle
+timeout and 10-second keep-alive.
 
 MASQUE-22: both HTTP versions drop a packet to a destination outside the
 routes and count it as dropped, not sent. connect-go also checks the IP
