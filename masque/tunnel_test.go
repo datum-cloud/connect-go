@@ -6,6 +6,7 @@ package masque
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/netip"
@@ -387,4 +388,70 @@ func TestTunnelCarrierFailureEndsSession(t *testing.T) {
 	if err := sessionErr(t, tn); err == nil {
 		t.Error("the session didn't end")
 	}
+}
+
+// TestDatagramErrorWaitsForTheStreamsSessionEnd checks that a failed datagram
+// read doesn't end an HTTP/3 session before the stream's reader reports the
+// SESSION_END that came with the stream's end. The provider sends SESSION_END
+// and closes the stream, so the datagram read fails as the stream's reader is
+// still reading the capsule.
+func TestDatagramErrorWaitsForTheStreamsSessionEnd(t *testing.T) {
+	tn, _ := reportedTunnel(t, nil)
+
+	stream := &gatedReader{chunks: make(chan []byte, 1)}
+	go tn.readCapsules(newCapsuleReader(stream))
+	read := make(chan struct{})
+	go tn.readH3Datagrams(failingDatagrams{err: io.EOF, called: read})
+
+	<-read
+	select {
+	case <-tn.done:
+		t.Fatal("the datagram error ended the session before the stream's reader")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	var end []byte
+	end = quicvarint.Append(end, capsuleSessionEnd)
+	end = quicvarint.Append(end, 1)
+	end = append(end, byte(connect.EndCredential))
+	stream.chunks <- end
+	close(stream.chunks)
+
+	<-tn.done
+	var se *connect.SessionEndedError
+	if err := tn.err; !errors.As(err, &se) || se.Reason != connect.EndCredential {
+		t.Fatalf("the session ended with %v, want the provider's SESSION_END", tn.err)
+	}
+}
+
+// gatedReader is a stream whose bytes the test sends on chunks, ending after
+// the last chunk.
+type gatedReader struct {
+	chunks chan []byte
+	buf    []byte
+}
+
+func (r *gatedReader) Read(p []byte) (int, error) {
+	for len(r.buf) == 0 {
+		chunk, ok := <-r.chunks
+		if !ok {
+			return 0, io.EOF
+		}
+		r.buf = chunk
+	}
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
+}
+
+// failingDatagrams is an HTTP/3 datagram source whose every read fails. It
+// signals called before it returns the error.
+type failingDatagrams struct {
+	err    error
+	called chan<- struct{}
+}
+
+func (f failingDatagrams) ReceiveDatagram(context.Context) ([]byte, error) {
+	f.called <- struct{}{}
+	return nil, f.err
 }

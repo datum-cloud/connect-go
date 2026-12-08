@@ -85,6 +85,12 @@ type tunnel struct {
 	err      error
 	closeErr error
 
+	// capsulesDone is closed once the stream's capsule reader returns. Over
+	// HTTP/3 the datagram reader fails only after the stream's read has, and
+	// the SESSION_END that came with the stream's end is why the session
+	// ended: the datagram reader waits for the capsule reader to report it.
+	capsulesDone chan struct{}
+
 	dmu       sync.Mutex
 	dropFn    func()
 	dropCount int // drops before dropFn was set
@@ -97,17 +103,18 @@ type tunnel struct {
 func newTunnel(ctx context.Context, h HTTP, car carrier, policy *AssignmentPolicy) *tunnel {
 	ctx, cancel := context.WithCancelCause(ctx)
 	t := &tunnel{
-		http:       h,
-		car:        car,
-		policy:     policy,
-		ctx:        ctx,
-		cancel:     cancel,
-		updates:    make(chan struct{}, 1),
-		packets:    make(chan []byte, 256),
-		haveAddr:   make(chan struct{}),
-		haveRoutes: make(chan struct{}),
-		done:       make(chan struct{}),
-		closed:     make(chan struct{}),
+		http:         h,
+		car:          car,
+		policy:       policy,
+		ctx:          ctx,
+		cancel:       cancel,
+		updates:      make(chan struct{}, 1),
+		packets:      make(chan []byte, 256),
+		haveAddr:     make(chan struct{}),
+		haveRoutes:   make(chan struct{}),
+		done:         make(chan struct{}),
+		closed:       make(chan struct{}),
+		capsulesDone: make(chan struct{}),
 	}
 	context.AfterFunc(ctx, func() { t.fail(context.Cause(ctx)) })
 	return t
@@ -124,6 +131,7 @@ var (
 // routes to the network, and SESSION_END ends the session with its reason.
 // Capsules of unknown types are ignored.
 func (t *tunnel) readCapsules(cr *capsuleReader) {
+	defer close(t.capsulesDone)
 	for {
 		typ, v, err := cr.next()
 		if err != nil {

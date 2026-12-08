@@ -168,13 +168,19 @@ func openH3Stream(ctx context.Context, cc *http3.ClientConn, req *http.Request) 
 	return rstr, rsp, nil
 }
 
+// datagramSource is the part of an HTTP/3 request stream the tunnel receives
+// HTTP Datagrams from.
+type datagramSource interface {
+	ReceiveDatagram(ctx context.Context) ([]byte, error)
+}
+
 // readH3Datagrams hands the session's HTTP Datagrams to the tunnel until the
 // session ends. A datagram that isn't well formed is dropped.
-func (t *tunnel) readH3Datagrams(rstr *http3.RequestStream) {
+func (t *tunnel) readH3Datagrams(src datagramSource) {
 	for {
-		data, err := rstr.ReceiveDatagram(t.ctx)
+		data, err := src.ReceiveDatagram(t.ctx)
 		if err != nil {
-			t.fail(err)
+			t.failDatagram(err)
 			return
 		}
 		id, pkt, err := parseDatagram(data)
@@ -182,5 +188,19 @@ func (t *tunnel) readH3Datagrams(rstr *http3.RequestStream) {
 			continue
 		}
 		t.inbound(id, pkt)
+	}
+}
+
+// failDatagram ends the session on a failed datagram read once the stream's
+// reader returns. Over HTTP/3 a datagram read fails only after the stream's
+// read has: the provider's SESSION_END arrives on the stream, possibly with
+// its end, so the stream's reader alone can say why the session ended. Waiting
+// for it keeps the session's ended-with reason instead of reporting the end of
+// the stream as a broken session.
+func (t *tunnel) failDatagram(err error) {
+	select {
+	case <-t.capsulesDone:
+		t.fail(err)
+	case <-t.done:
 	}
 }
