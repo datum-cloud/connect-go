@@ -16,6 +16,18 @@ func ShortenNetworkWaits(assignment, routes time.Duration) (restore func()) {
 	return func() { assignmentWait, routeGrace = oldA, oldR }
 }
 
+// ShortenH3Timing sets how long an HTTP/3 session idles before a QUIC
+// keep-alive goes out and how long the provider may send nothing before the
+// session ends, for the tests in package masque_test, and returns the
+// function that restores the production values. A keepAlive of zero turns
+// keep-alives off. Tests that call it must not run in parallel with tests
+// that open sessions.
+func ShortenH3Timing(keepAlive, idle time.Duration) (restore func()) {
+	old := h3Timing
+	h3Timing.keepAlive, h3Timing.idle = keepAlive, idle
+	return func() { h3Timing = old }
+}
+
 // LengthenReleaseWait sets how long stopping a device reader waits for an
 // interrupted Read to return, for the tests in package masque_test, and
 // returns the function that restores it. Tests that call it must not run

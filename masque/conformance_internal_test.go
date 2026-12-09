@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	connect "go.datum.net/connect-go/internal/core"
 )
@@ -113,17 +114,20 @@ func TestSourceOutsidePrefixIsDroppedAndCounted(t *testing.T) {
 	}
 }
 
-// TestH3IdleSessionSettings covers the HTTP/3 half of MASQUE-14: QUIC
-// keep-alives hold an idle session open, and the idle timeout ends a
-// session whose provider has gone silent. HTTP/2 is covered by
-// TestH2PingsKeepStreamAlive and TestH2SilentPeerFailsStream.
+// TestH3IdleSessionSettings covers the production timers of the HTTP/3 half
+// of MASQUE-14: a session whose provider sends nothing for 30 seconds ends,
+// and QUIC keep-alives go out often enough to hold an idle session open.
+// TestH3KeepAliveHoldsIdleSession and
+// TestH3SilentProviderEndsSessionAndReconnects check the behaviour with
+// shortened timers. HTTP/2 is covered by TestH2PingsKeepStreamAlive and
+// TestH2SilentPeerFailsStream.
 func TestH3IdleSessionSettings(t *testing.T) {
 	c := h3QUICConfig()
-	if c.MaxIdleTimeout <= 0 {
-		t.Fatalf("MaxIdleTimeout = %v, want a bound so a silent provider ends the session", c.MaxIdleTimeout)
+	if c.MaxIdleTimeout != 30*time.Second {
+		t.Errorf("MaxIdleTimeout = %v, want 30s, the contract's bound on a silent provider", c.MaxIdleTimeout)
 	}
-	if c.KeepAlivePeriod <= 0 || c.KeepAlivePeriod >= c.MaxIdleTimeout {
-		t.Errorf("KeepAlivePeriod = %v, want more often than the %v idle timeout", c.KeepAlivePeriod, c.MaxIdleTimeout)
+	if c.KeepAlivePeriod != 10*time.Second {
+		t.Errorf("KeepAlivePeriod = %v, want 10s, well inside the idle timeout", c.KeepAlivePeriod)
 	}
 	if !c.EnableDatagrams {
 		t.Error("EnableDatagrams is off; CONNECT-IP over HTTP/3 needs HTTP Datagrams")
