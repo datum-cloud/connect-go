@@ -125,3 +125,23 @@ jobs:
       # refuse it with errors.ErrUnsupported.
       - name: Run privileged tests
         run: task test:privileged
+
+  test-windows:
+    # task ci only cross-compiles for Windows. Run the device tests there:
+    # the Wintun device's cancellable read waits on real Windows events, and
+    # the client must end that read when Run returns.
+    name: Test on Windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # The race detector needs cgo, which the runner's MinGW gcc provides.
+      - name: Test
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race ./internal/wintundev/... ./tun/... ./masque/...

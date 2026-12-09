@@ -297,6 +297,88 @@ func TestCloseReleasesContextReaderWithoutClosingDevice(t *testing.T) {
 	}
 }
 
+// lateDevice is a fakeDevice with a ReadContext that, once ctx ends,
+// returns the packet in late instead of ctx's error, the first time: a
+// packet the Read took as it was interrupted.
+type lateDevice struct {
+	*fakeDevice
+	late atomic.Pointer[[]byte]
+}
+
+func (d *lateDevice) ReadContext(ctx context.Context, bufs [][]byte, sizes []int, offset int) (int, error) {
+	select {
+	case p := <-d.fromHost:
+		sizes[0] = copy(bufs[0][offset:], p)
+		return 1, nil
+	case <-ctx.Done():
+		if p := d.late.Swap(nil); p != nil {
+			sizes[0] = copy(bufs[0][offset:], *p)
+			return 1, nil
+		}
+		return 0, ctx.Err()
+	case <-d.closed:
+		return 0, os.ErrClosed
+	}
+}
+
+// TestPacketReadAtReleaseGoesToNextRun stops a client whose device Read
+// returns a packet as Release interrupts it. The packet must not be
+// dropped: the next Run on the same device sends it first.
+func TestPacketReadAtReleaseGoesToNextRun(t *testing.T) {
+	first, second := newFakeSession(HTTPH3), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(first, nil), returns(second, nil)}}
+	d := newTestDriver(t, Config{}, s)
+	dev, rec := &lateDevice{fakeDevice: newFakeDevice()}, newRecorder()
+	late := packet("fd00:0:1::1", 9)
+	dev.late.Store(&late)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := runDriver(ctx, d, dev, rec)
+	rec.waitUp(t)
+	cancel()
+	result(t, done)
+	d.Release()
+	if dev.late.Load() != nil {
+		t.Fatal("Release didn't interrupt the Read")
+	}
+
+	done = runDriver(t.Context(), d, dev, rec)
+	rec.waitUp(t)
+	if got := second.sent(t); got[40] != 9 {
+		t.Errorf("next session got %v, want the packet read at Release", got)
+	}
+	second.Close()
+	result(t, done)
+}
+
+// TestPacketReadAtReleaseNotGivenToOtherDevice checks that a packet read
+// from one device as Release interrupted it isn't sent for another device.
+func TestPacketReadAtReleaseNotGivenToOtherDevice(t *testing.T) {
+	first, second := newFakeSession(HTTPH3), newFakeSession(HTTPH3)
+	s := &script{steps: []func(HTTP) (Session, error){returns(first, nil), returns(second, nil)}}
+	d := newTestDriver(t, Config{}, s)
+	dev, rec := &lateDevice{fakeDevice: newFakeDevice()}, newRecorder()
+	late := packet("fd00:0:1::1", 9)
+	dev.late.Store(&late)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := runDriver(ctx, d, dev, rec)
+	rec.waitUp(t)
+	cancel()
+	result(t, done)
+	d.Release()
+
+	other := newFakeDevice()
+	done = runDriver(t.Context(), d, other, rec)
+	rec.waitUp(t)
+	other.send(packet("fd00:0:1::1", 2))
+	if got := second.sent(t); got[40] != 2 {
+		t.Errorf("session for another device got %v, want only that device's packet", got)
+	}
+	second.Close()
+	result(t, done)
+}
+
 // burstDevice reads a packet on every Read, and fails, with one more
 // packet, after n of them.
 type burstDevice struct {
@@ -315,7 +397,7 @@ func (d *burstDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 
 func TestPumpExitsWhenDeviceFailsWithQueueFull(t *testing.T) {
 	dev := &burstDevice{fakeDevice: newFakeDevice(), n: pumpQueue}
-	p := newDevicePump(dev)
+	p := newDevicePump(dev, nil)
 	select {
 	case <-p.exited:
 	case <-time.After(5 * time.Second):
