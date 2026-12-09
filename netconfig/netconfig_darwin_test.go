@@ -63,6 +63,15 @@ func TestApplyDarwin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The kernel adds an IPv6 route only through an interface with an
+	// IPv6 address, so the other utun gets one first.
+	if err := netconfig.ApplyWithPolicy(otherName, connect.Network{
+		Prefix:  netip.MustParsePrefix("fd00:0:1::3:0:0/96"),
+		Address: netip.MustParseAddr("fd00:0:1::3:0:1"),
+		MTU:     1280,
+	}, policy); err != nil {
+		t.Fatalf("Apply on the other utun: %v", err)
+	}
 	foreign := netip.MustParsePrefix("fd20:0:77::/64")
 	addForeignRoute(t, otherName, foreign)
 
