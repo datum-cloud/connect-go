@@ -25,15 +25,21 @@ source:
   enabled: false
 
 changelog:
-  # The GitHub API links each entry to its commit and author.
+  # The GitHub API gives each entry its author's GitHub login. GoReleaser
+  # reads the commits from git instead when there is no previous tag, as
+  # for the first release.
   use: github
   sort: asc
+  # The commit, which GitHub links, its subject and, from the GitHub API,
+  # its author's login. Never the author's email address, which is all git
+  # has.
+  format: "{{ .SHA }}: {{ .Message }}{{ with .AuthorUsername }} (@{{ . }}){{ end }}"
   filters:
     exclude:
-      # The repository merges with merge commits; the commits they bring in
-      # carry the change descriptions.
-      - "^Merge pull request "
-      - "^Merge branch "
+      # The repository merges with merge commits, and a branch can merge
+      # main back in; the commits they bring in carry the change
+      # descriptions.
+      - "^Merge "
   groups:
     - title: Features
       regexp: '^feat(\([^)]*\))?!?:'

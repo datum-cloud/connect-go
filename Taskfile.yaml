@@ -14,6 +14,10 @@ vars:
   # Platforms the packages must build and vet on. The SDK's design targets
   # Linux and macOS for v1; Windows keeps the core portable.
   PLATFORMS: linux darwin windows
+  # Workflow linters for task lint:workflows. CI installs the same
+  # shellcheck release; keep its version and checksum in ci.yaml in step.
+  ACTIONLINT_VERSION: v1.7.12
+  SHELLCHECK_VERSION: v0.12.0
 
 tasks:
   default:
@@ -137,6 +141,28 @@ tasks:
     desc: Fail when the code reaches a known vulnerability in Go or a dependency
     cmds:
       - go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  lint:workflows:
+    desc: >-
+      Lint the GitHub Actions workflows with actionlint, which checks their
+      inline scripts with shellcheck, and the scripts under .github/scripts
+      with shellcheck. Needs shellcheck on PATH
+    preconditions:
+      - sh: command -v shellcheck
+        msg: >-
+          Install shellcheck (CI uses {{.SHELLCHECK_VERSION}}). Without it
+          actionlint skips the workflows' inline scripts
+    cmds:
+      - go run github.com/rhysd/actionlint/cmd/actionlint@{{.ACTIONLINT_VERSION}}
+      - shellcheck .github/scripts/*.sh
+
+  test:release-gates:
+    desc: >-
+      Test the Release workflow's gates, the tag or commit check and the
+      check-run check, against a throwaway repository and a stub gh. Needs
+      bash, git and jq
+    cmds:
+      - .github/scripts/release-gates-test.sh
 
   ci:
     desc: Lint, test, cross-compile and scan for known vulnerabilities
