@@ -64,12 +64,12 @@ func TestApplyDarwin(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The kernel adds an IPv6 route only through an interface with an
-	// IPv6 address, so the other utun gets one first.
-	if err := netconfig.ApplyWithPolicy(otherName, connect.Network{
-		Prefix:  netip.MustParsePrefix("fd00:0:1::3:0:0/96"),
-		Address: netip.MustParseAddr("fd00:0:1::3:0:1"),
+	// IPv6 address, so the other utun gets one first, outside every route
+	// the test applies.
+	if err := netconfig.Apply(otherName, connect.Network{
+		Address: netip.MustParseAddr("fd20:0:76::1"),
 		MTU:     1280,
-	}, policy); err != nil {
+	}); err != nil {
 		t.Fatalf("Apply on the other utun: %v", err)
 	}
 	foreign := netip.MustParsePrefix("fd20:0:77::/64")
@@ -257,9 +257,12 @@ func checkApplied(t *testing.T, name string, nw connect.Network) {
 		t.Errorf("global addresses = %v, want %v", global, wantAddrs)
 	}
 
+	// A host route the kernel cloned from one of the routes, as it does
+	// for the ping's peer, carries the route's flags but is not one of
+	// them.
 	var got, want []string
 	for _, r := range kernelRoutes(t) {
-		if r.index == ifi.Index && r.flags&unix.RTF_PROTO3 != 0 {
+		if r.index == ifi.Index && r.flags&unix.RTF_PROTO3 != 0 && r.flags&unix.RTF_WASCLONED == 0 {
 			got = append(got, r.prefix.String())
 		}
 	}
@@ -270,6 +273,11 @@ func checkApplied(t *testing.T, name string, nw connect.Network) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("routes = %v, want %v", got, want)
+		for _, r := range kernelRoutes(t) {
+			if r.prefix.Addr().IsGlobalUnicast() {
+				t.Logf("kernel route %v index %d flags %#x", r.prefix, r.index, r.flags)
+			}
+		}
 	}
 }
 
