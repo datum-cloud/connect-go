@@ -18,7 +18,8 @@ import "go.datum.net/connect-go/internal/core"
 //
 //   - A method ReadContext(ctx context.Context, bufs [][]byte, sizes []int,
 //     offset int) (int, error) that is Read but returns ctx's error,
-//     without taking a packet, once ctx ends. A packetio.Device has one.
+//     without taking a packet, once ctx ends. A packetio.Device has one,
+//     and so does the Wintun device tun.Create returns on Windows.
 //   - A method SetReadDeadline(t time.Time) error after which a blocked
 //     Read returns an error once t passes, as a net.Conn's does.
 //   - A File method returning an *os.File whose SetReadDeadline works,
@@ -32,15 +33,21 @@ import "go.datum.net/connect-go/internal/core"
 // Read, waits for the Read to return, and clears the deadline. Starting a
 // run clears any read deadline already set on the device.
 //
-// The wait is best effort and lasts at most about a second, so a device
-// that offers File must return the descriptor its Read reads from;
-// otherwise the old Read can outlive Run as if the device offered nothing.
+// The client waits at most about a second for the Read to end, then lets
+// Run return anyway, leaving a deadline it set for the next run to clear.
+// A device whose Read ends as above, as every device from the tun package
+// does, returns well within that. The wait runs out only for a device that
+// offers one of these without honoring it: a ReadContext that doesn't
+// return once ctx ends, or a File other than the descriptor its Read reads
+// from. Then the old Read outlives Run as if the device offered nothing:
+// make the device end its Read as described, or treat it as one that
+// can't.
 //
-// A device with none of these, such as a Wintun device on Windows, can't
-// have its Read ended. Run still returns at once, but its reader stays in
-// that Read until the device delivers a packet, which the reader drops, or
-// is closed. To reuse such a device, expect to lose that first packet, or
-// close it and open a new one.
+// A device with none of these, such as one made by wireguard-go's own
+// tun.CreateTUN on Windows, can't have its Read ended. Run still returns
+// at once, but its reader stays in that Read until the device delivers a
+// packet, which the reader drops, or is closed. To reuse such a device,
+// expect to lose that first packet, or close it and open a new one.
 type Device = core.Device
 
 // Path is how a tunnel reached the provider: its transport path, "h3" or

@@ -21,8 +21,10 @@ const pumpQueue = 64
 
 // releaseWait bounds how long stop waits for an interrupted Read to
 // return. An interruptible device's Read returns at once; the bound only
-// keeps a device whose File isn't the one its Read reads from, say, from
-// holding up the end of a Run. A variable so tests can lengthen it.
+// keeps a device that doesn't honor its interrupt, such as one whose File
+// isn't the one its Read reads from, from holding up the end of a Run.
+// connect.Device documents what a caller does then. A variable so tests
+// can lengthen it.
 var releaseWait = time.Second
 
 // errDriverClosed is what Run returns once Close was called.
@@ -80,7 +82,8 @@ type deadlineReader interface {
 // one. In order of preference, dev may:
 //
 //   - have a ReadContext method (a [contextReader]), such as a
-//     packetio.Device: canceling the pump's context ends the Read;
+//     packetio.Device or the Wintun device from tun.Create on Windows:
+//     canceling the pump's context ends the Read;
 //   - have a SetReadDeadline method (a [deadlineReader]); or
 //   - return from File an *os.File whose read deadline can be set, which is
 //     a non-blocking descriptor in Go's poller, as every device from
