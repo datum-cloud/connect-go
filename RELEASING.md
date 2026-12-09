@@ -7,6 +7,31 @@ conformance report for the tagged commit. GoReleaser
 ([`.goreleaser.yaml`](.goreleaser.yaml)) writes the release; it builds no
 binaries.
 
+## First release
+
+The first tag changes what `go get go.datum.net/connect-go@latest`
+resolves to, from a pseudo-version of `main` to the tag. Before tagging
+it, as well as the steps below:
+
+- [ ] **Review the README's Install section.** It must read correctly once
+  the tag exists: it recommends `go get go.datum.net/connect-go@latest`,
+  offers `@main` for changes that aren't released, and says nothing about
+  whether a release exists. `TestReadmeInstallUsesPublishedModule` checks
+  this wording, and that the contract version the README names is
+  `connect.ContractVersion`. The release version is the tag; don't change
+  the contract version to match it.
+- [ ] **Review the README's pre-release warning and Known limits.** They
+  must describe the code being tagged.
+- [ ] **Choose a v0 version**, such as `v0.1.0`. A v0 release lets the API
+  change; `v1.0.0` promises that it won't.
+
+After the Release workflow has published it, check that the module proxy
+serves the tag as the latest version:
+
+```sh
+GOPROXY=https://proxy.golang.org go list -m go.datum.net/connect-go@latest
+```
+
 ## Before you tag
 
 Pick the commit on `main` to release, the candidate, and check it yourself.
