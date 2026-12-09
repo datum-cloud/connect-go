@@ -3,11 +3,11 @@ module go.datum.net/connect-go
 go 1.27.4
 
 require (
-	github.com/quic-go/connect-ip-go v0.6.0
-	github.com/quic-go/quic-go v0.64.1
+	github.com/quic-go/connect-ip-go v0.8.0
+	github.com/quic-go/quic-go v0.66.0
 	github.com/vishvananda/netlink v1.3.1
 	github.com/yosida95/uritemplate/v3 v3.0.2
-	golang.org/x/net v0.62.0
+	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee

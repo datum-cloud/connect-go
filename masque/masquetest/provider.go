@@ -541,6 +541,8 @@ func (p *Provider) serveH3(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Capsule-Protocol", "?1")
 	w.WriteHeader(http.StatusOK)
+	// HTTPStream doesn't send the response header; the flush does.
+	w.(http.Flusher).Flush()
 	str := w.(http3.HTTPStreamer).HTTPStream()
 
 	ctx, cancel := context.WithCancel(r.Context())

@@ -209,7 +209,8 @@ func (t *tunnel) readH3Datagrams(src datagramSource) {
 // read has: the provider's SESSION_END arrives on the stream, possibly with
 // its end, so the stream's reader alone can say why the session ended. Waiting
 // for it keeps the session's ended-with reason instead of reporting the end of
-// the stream as a broken session.
+// the stream as a broken session. TestH3DatagramReadFailsOnlyAfterTheStreamRead
+// checks that quic-go keeps this order.
 func (t *tunnel) failDatagram(err error) {
 	select {
 	case <-t.capsulesDone:
