@@ -29,6 +29,10 @@ import "go.datum.net/connect-go/internal/core"
 //     sets the descriptor non-blocking before calling os.NewFile, and its
 //     Read reads that file.
 //
+// A Read that returns packets as it is ended, because it took them just as
+// ctx ended or the deadline passed, loses none: the client keeps them, and
+// the next Run on the same device sends them first.
+//
 // For the last two the client sets a read deadline in the past to end the
 // Read, waits for the Read to return, and clears the deadline. Starting a
 // run clears any read deadline already set on the device.

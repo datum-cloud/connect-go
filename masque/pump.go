@@ -41,9 +41,12 @@ var errDriverClosed = errors.New("masque: the driver is closed")
 // the pump interrupts a Read in progress, and returns once the reader has
 // exited, when the device offers a way to do that; see [interruptFor]. The
 // device stays open and its next packet stays unread, for whoever reads it
-// next. A device that offers none can't have its Read interrupted: the
-// stopped reader exits once that Read returns, which closing the device
-// makes it do, and drops the packets the Read returned.
+// next. A Read that took packets as it was interrupted, which a ReadContext
+// or a read deadline can't rule out, keeps them in leftover, and the
+// driver hands them to the next pump on the same device; see [carry]. A
+// device that offers none can't have its Read interrupted: the stopped
+// reader exits once that Read returns, which closing the device makes it
+// do, and drops the packets the Read returned.
 type devicePump struct {
 	dev     connect.Device
 	ctx     context.Context    // ends when the pump stops
@@ -58,6 +61,10 @@ type devicePump struct {
 	done     chan struct{} // closed once the device fails; err is set first
 	exited   chan struct{} // closed once the reader goroutine returned
 	err      error
+	// leftover holds the packets of a Read that returned once the pump was
+	// stopped, from an interruptible device. The reader sets it before
+	// closing exited.
+	leftover [][]byte
 	// interrupt ends a Read in progress, and reset undoes what interrupt
 	// did to the device; both are nil for a device that can't be
 	// interrupted.
@@ -107,7 +114,9 @@ func interruptFor(dev connect.Device, cancel context.CancelFunc) (interrupt, res
 	return func() { _ = set(time.Unix(1, 0)) }, func() { _ = set(time.Time{}) }, true
 }
 
-func newDevicePump(dev connect.Device) *devicePump {
+// newDevicePump starts a pump reading dev. The carried packets, which a
+// stopped pump of the same device read, are the first the next Run sends.
+func newDevicePump(dev connect.Device, carried [][]byte) *devicePump {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &devicePump{
 		dev:      dev,
@@ -118,6 +127,9 @@ func newDevicePump(dev connect.Device) *devicePump {
 		stopped:  make(chan struct{}),
 		done:     make(chan struct{}),
 		exited:   make(chan struct{}),
+	}
+	for _, pkt := range carried[:min(len(carried), pumpQueue)] {
+		p.packets <- pkt
 	}
 	if interrupt, reset, ok := interruptFor(dev, cancel); ok {
 		p.interrupt, p.reset = interrupt, reset
@@ -142,8 +154,10 @@ func (p *devicePump) run() {
 	}
 	for {
 		count, err := read(bufs, sizes, deviceOffset)
-		if err != nil && p.ctx.Err() != nil {
-			// The pump was stopped, which isn't a device failure.
+		if p.ctx.Err() != nil {
+			// The pump was stopped, which isn't a device failure. Packets
+			// the Read took as it was interrupted go to the next pump.
+			p.keep(bufs[:count], sizes)
 			return
 		}
 		for i := range count {
@@ -160,6 +174,7 @@ func (p *devicePump) run() {
 			select {
 			case p.packets <- pkt:
 			case <-p.stopped:
+				p.keep(bufs[i:count], sizes[i:])
 				return
 			}
 		}
@@ -177,7 +192,8 @@ func (p *devicePump) run() {
 }
 
 // stop makes the reader exit. It is the pump's single release point and is
-// idempotent. Packets the pump already holds are discarded.
+// idempotent. Packets the pump already holds are discarded, except those a
+// Read took as stop interrupted it, which carry returns.
 //
 // For a device that can be interrupted, stop ends the Read in progress and
 // returns once the reader has exited, so nothing the host sends afterwards
@@ -204,6 +220,31 @@ func (p *devicePump) stop() {
 	})
 }
 
+// keep copies the packets in bufs, which a Read took as the pump was
+// stopped, into leftover for the next pump. A device that can't be
+// interrupted gets none: its Read may return long after the stop, and the
+// stopped reader drops what it returns.
+func (p *devicePump) keep(bufs [][]byte, sizes []int) {
+	if p.interrupt == nil {
+		return
+	}
+	for i, b := range bufs {
+		p.leftover = append(p.leftover, append([]byte(nil), b[deviceOffset:deviceOffset+sizes[i]]...))
+	}
+}
+
+// carry returns the packets a stopped pump's last Read took as it was
+// interrupted, for the next pump of the same device, or nil. It returns
+// nil while the reader hasn't exited, when stop gave up waiting for it.
+func (p *devicePump) carry() [][]byte {
+	select {
+	case <-p.exited:
+		return p.leftover
+	default:
+		return nil
+	}
+}
+
 // unread gives back a packet that a Run took but could not send.
 func (p *devicePump) unread(pkt []byte) {
 	select {
@@ -223,7 +264,9 @@ func (p *devicePump) failed() bool {
 }
 
 // pumpFor returns the pump reading dev, starting one for a new device or
-// after the last one failed, and stopping the one it replaces.
+// after the last one failed, and stopping the one it replaces. A new pump
+// for the device that the replaced or released pump read starts with the
+// packets that pump's last Read took as it was interrupted.
 func (d *driver) pumpFor(dev connect.Device) (*devicePump, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -233,10 +276,17 @@ func (d *driver) pumpFor(dev connect.Device) (*devicePump, error) {
 	if d.pump != nil && sameDevice(d.pump.dev, dev) && !d.pump.failed() {
 		return d.pump, nil
 	}
+	prev := d.released
 	if d.pump != nil {
 		d.pump.stop()
+		prev = d.pump
 	}
-	d.pump = newDevicePump(dev)
+	d.released = nil
+	var carried [][]byte
+	if prev != nil && sameDevice(prev.dev, dev) {
+		carried = prev.carry()
+	}
+	d.pump = newDevicePump(dev, carried)
 	return d.pump, nil
 }
 

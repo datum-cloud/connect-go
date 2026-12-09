@@ -58,7 +58,10 @@ type driver struct {
 	h3Wait time.Duration // the wait before the next move back to HTTP/3
 	h3Next time.Time     // HTTP/3 failed; don't try it again before this
 	pump   *devicePump   // reads the device across Runs
-	closed bool
+	// released is the pump Release stopped, until the next pump takes the
+	// packets it carries.
+	released *devicePump
+	closed   bool
 }
 
 var (
@@ -96,13 +99,16 @@ func newDriver(cfg Config) (*driver, error) {
 // device with a ReadContext or SetReadDeadline method or a pollable File,
 // Release ends the Read in progress and returns once the reader has
 // exited, so the reader reads nothing the host sends afterwards. It waits
-// for that up to a second. Any other device's reader exits only once its
-// current Read returns, which closing the device makes it do.
+// for that up to a second. Packets that Read took as it was ended aren't
+// released: the next Run on the same device sends them first. Any other
+// device's reader exits only once its current Read returns, which closing
+// the device makes it do.
 func (d *driver) Release() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.pump != nil {
 		d.pump.stop()
+		d.released = d.pump
 		d.pump = nil
 	}
 }
@@ -114,6 +120,9 @@ func (d *driver) Close() error {
 	d.closed = true
 	d.mu.Unlock()
 	d.Release()
+	d.mu.Lock()
+	d.released = nil
+	d.mu.Unlock()
 	return nil
 }
 
