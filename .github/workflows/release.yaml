@@ -58,6 +58,9 @@ env:
 jobs:
   verify:
     name: Verify the release commit
+    # A pull request into a branch other than main, such as one stacked on
+    # another pull request, has no main commit to dry-run against.
+    if: github.event_name != 'pull_request' || github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -87,9 +90,8 @@ jobs:
         run: |
           case "$EVENT" in
             push)
-              echo "version=$TAG" >> "$GITHUB_OUTPUT"
-              echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
-              exit 0
+              ref="refs/tags/$TAG"
+              version="$TAG"
               ;;
             workflow_dispatch)
               ref="$INPUT_REF"
@@ -116,7 +118,21 @@ jobs:
             fi
             version="$next-dryrun"
           fi
-          echo "Dry run of $version on $ref. Nothing is tagged or published."
+          # Check both before writing them to the step's outputs, where a
+          # newline in a manual run's input would add an output of its own.
+          # release-commit.sh checks them again.
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if [[ "$version" == *$'\n'* ]] || ! [[ "$version" =~ $semver ]]; then
+            echo "::error::The version is not a semantic version (vMAJOR.MINOR.PATCH[-PRERELEASE])."
+            exit 1
+          fi
+          if [ -z "$ref" ] || [[ "$ref" == *$'\n'* ]] || ! [[ "$ref" =~ ^[0-9A-Za-z._/@^~-]+$ ]]; then
+            echo "::error::The ref must be one commit, branch or tag name."
+            exit 1
+          fi
+          if [ "$EVENT" != push ]; then
+            echo "Dry run of $version on $ref. Nothing is tagged or published."
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 

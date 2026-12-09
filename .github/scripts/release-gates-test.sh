@@ -250,6 +250,26 @@ touch "$GH_STUB_DIR/fail"
 expect 'checks: a failed API call is refused' 1 'HTTP 502' \
   env RELEASE_CHECKS_TIMEOUT=3600 "$checks" example/repo "$sha"
 
+##
+## release.yaml runs these scripts, not copies of them
+##
+
+workflow="$here/../workflows/release.yaml"
+for script in release-commit.sh release-checks.sh; do
+  if grep -Eq "^ +run: \.github/scripts/$script " "$workflow"; then
+    pass "workflow: release.yaml runs $script"
+  else
+    fail "workflow: release.yaml doesn't run .github/scripts/$script"
+  fi
+done
+for inline in 'merge-base --is-ancestor' 'check-runs?filter'; do
+  if grep -Fq -- "$inline" "$workflow"; then
+    fail "workflow: release.yaml has an inline copy of a gate ($inline)"
+  else
+    pass "workflow: release.yaml has no inline copy of a gate ($inline)"
+  fi
+done
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures release gate test(s) failed."
   exit 1

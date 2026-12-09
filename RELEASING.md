@@ -118,7 +118,8 @@ gh run watch -R datum-cloud/connect-go \
 ```
 
 `ref` is the candidate, a commit, branch or tag on `main`; it defaults to
-`main`. `version` is the version to write the notes for. Leave it empty
+`main`. `version` is the version to write the notes for, a semantic
+version such as `v0.1.0`; the run refuses anything else. Leave it empty
 for the version after the latest tag with a `-dryrun` suffix, such as
 `v0.1.0-dryrun` while nothing is tagged.
 
@@ -138,7 +139,9 @@ dry run differs from a release in three ways:
 
 A pull request that changes the Release workflow, its scripts or
 `.goreleaser.yaml` runs the dry run on the `main` commit it is based on,
-with the pull request's own workflow and GoReleaser configuration.
+with the pull request's own workflow and GoReleaser configuration. A pull
+request into any other branch, such as one stacked on another pull
+request, skips the dry run, since its base isn't a `main` commit.
 
 The CI workflow's `Lint workflows and test the release gates` job lints the
 workflows with actionlint and shellcheck, and runs
