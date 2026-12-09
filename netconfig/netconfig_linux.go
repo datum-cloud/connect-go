@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 
 	"github.com/vishvananda/netlink"
@@ -21,51 +20,9 @@ import (
 	"go.datum.net/connect-go"
 )
 
-// Apply configures a dedicated tunnel interface with a locally trusted
-// address. Use [ApplyWithPolicy] for a provider assignment and its routes.
-// If a change fails, Apply reverses the changes it has made, as
-// [ApplyWithPolicy] does.
-func Apply(ifname string, nw connect.Network) error {
-	if err := validateAddress(nw.Address); err != nil {
-		return err
-	}
-	if len(nw.Routes) != 0 {
-		return errors.New("netconfig: use ApplyWithPolicy to authorize routes")
-	}
-	return apply(ifname, nw)
-}
-
-// applyMu serializes the read and reconcile operations within this process.
-var applyMu sync.Mutex
-
 // routeProtocol identifies routes installed by this package on the tunnel
 // interface. Other route managers should use their own protocol value.
 const routeProtocol netlink.RouteProtocol = 253
-
-// ApplyWithPolicy configures a dedicated tunnel interface with the supplied
-// MTU, client address, and approved routes. It reconciles its own routes and
-// removes global IPv6 addresses on that interface left by previous assignments.
-// It refuses to install a route whose destination has an existing main-table
-// route owned by another interface or route manager.
-//
-// The assignment and each advertised route must pass policy before the
-// interface is changed. When nw.Prefix is omitted, the assignment is nw.Address/128.
-//
-// If a change fails, ApplyWithPolicy reverses the changes it has already
-// made, newest first, so the interface keeps its earlier configuration. It
-// returns the failure joined with any error from reversing a change.
-func ApplyWithPolicy(ifname string, nw connect.Network, policy RoutePolicy) error {
-	if err := validateAddress(nw.Address); err != nil {
-		return err
-	}
-	if err := validateAllowedAssignment(nw.Address, nw.Prefix, policy.AllowedAddressPrefixes); err != nil {
-		return err
-	}
-	if err := validateRoutes(nw.Routes, policy); err != nil {
-		return err
-	}
-	return apply(ifname, nw)
-}
 
 // apply reads the interface's state, then changes it one step at a time.
 // If a step fails, apply reverses the steps already taken, in reverse order,
@@ -217,14 +174,9 @@ func apply(ifname string, nw connect.Network) (err error) {
 	return nil
 }
 
-// Clear removes routes managed by this package on the dedicated tunnel
-// interface and the address of the last successfully applied network. It
-// succeeds if the configuration or interface has already been removed.
-func Clear(ifname string, nw connect.Network) error {
-	if err := validateAddress(nw.Address); err != nil {
-		return err
-	}
-
+// clearNetwork removes the routes this package installed on the interface
+// and nw's address. See [Clear].
+func clearNetwork(ifname string, nw connect.Network) error {
 	applyMu.Lock()
 	defer applyMu.Unlock()
 	link, err := resolveLink(ifname)
@@ -266,34 +218,6 @@ func Clear(ifname string, nw connect.Network) error {
 			return fmt.Errorf("netconfig: remove address %s: %w", addr.IPNet, err)
 		}
 		break
-	}
-	return nil
-}
-
-func validateAddress(addr netip.Addr) error {
-	if !addr.IsValid() {
-		return errors.New("netconfig: network has no address")
-	}
-	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || !addr.IsGlobalUnicast() {
-		return fmt.Errorf("netconfig: address %s must be an unscoped IPv6 global unicast address", addr)
-	}
-	return nil
-}
-
-func validateAllowedAssignment(addr netip.Addr, assignment netip.Prefix, allowed []netip.Prefix) error {
-	if assignment == (netip.Prefix{}) {
-		assignment = netip.PrefixFrom(addr, 128)
-	}
-	if !ipv6Prefix(assignment) || assignment != assignment.Masked() || !assignment.Contains(addr) {
-		return fmt.Errorf("netconfig: invalid IPv6 assignment %s for address %s", assignment, addr)
-	}
-	for _, p := range allowed {
-		if !ipv6Prefix(p) {
-			return fmt.Errorf("netconfig: invalid allowed IPv6 address prefix %s", p)
-		}
-	}
-	if !prefixAllowed(assignment, allowed) {
-		return fmt.Errorf("netconfig: assigned prefix %s is outside the allowed address prefixes", assignment)
 	}
 	return nil
 }
@@ -359,42 +283,6 @@ func validInterfaceName(name string) bool {
 	}
 	return len(name) < unix.IFNAMSIZ && !strings.ContainsAny(name, "/:\x00") &&
 		strings.IndexFunc(name, unicode.IsSpace) < 0
-}
-
-func validateRoutes(routes []netip.Prefix, policy RoutePolicy) error {
-	for _, p := range policy.AllowedPrefixes {
-		if !ipv6Prefix(p) {
-			return fmt.Errorf("netconfig: invalid allowed IPv6 prefix %s", p)
-		}
-	}
-	for _, p := range routes {
-		if !ipv6Prefix(p) {
-			return fmt.Errorf("netconfig: invalid IPv6 route %s", p)
-		}
-		if p.Bits() == 0 {
-			if !policy.AllowDefaultRoute {
-				return errors.New("netconfig: IPv6 default route requires explicit permission")
-			}
-			continue
-		}
-		if !prefixAllowed(p.Masked(), policy.AllowedPrefixes) {
-			return fmt.Errorf("netconfig: route %s is outside the allowed prefixes", p)
-		}
-	}
-	return nil
-}
-
-func ipv6Prefix(p netip.Prefix) bool {
-	return p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6()
-}
-
-func prefixAllowed(prefix netip.Prefix, allowed []netip.Prefix) bool {
-	for _, p := range allowed {
-		if p.Bits() <= prefix.Bits() && p.Contains(prefix.Addr()) {
-			return true
-		}
-	}
-	return false
 }
 
 func planRoutes(routes []netlink.Route, index int, want []netip.Prefix) (map[netip.Prefix]netlink.Route, []netlink.Route, error) {

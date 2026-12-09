@@ -5,13 +5,11 @@
 package netconfig_test
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,59 +21,8 @@ import (
 	"go.datum.net/connect-go/tun"
 )
 
-var (
-	policy = netconfig.RoutePolicy{
-		AllowedAddressPrefixes: []netip.Prefix{netip.MustParsePrefix("fd00:0:1::/48")},
-		AllowedPrefixes: []netip.Prefix{
-			netip.MustParsePrefix("fd00:0:1::/48"),
-			netip.MustParsePrefix("fd20::/32"),
-		},
-	}
-	first = connect.Network{
-		Prefix:  netip.MustParsePrefix("fd00:0:1::1:0:0/96"),
-		Address: netip.MustParseAddr("fd00:0:1::1:0:1"),
-		Routes: []netip.Prefix{
-			netip.MustParsePrefix("fd00:0:1::/48"),
-			netip.MustParsePrefix("fd20:0:99::/64"),
-		},
-		MTU: 1280,
-	}
-	// second is the network after a reconnect: a new address, one route
-	// kept, one gone and one new.
-	second = connect.Network{
-		Prefix:  netip.MustParsePrefix("fd00:0:1::2:0:0/96"),
-		Address: netip.MustParseAddr("fd00:0:1::2:0:7"),
-		Routes: []netip.Prefix{
-			netip.MustParsePrefix("fd00:0:1::/48"),
-			netip.MustParsePrefix("fd20:0:42::/64"),
-		},
-		MTU: 1300,
-	}
-)
-
-// TestApplyRefuses checks the errors Apply returns before it changes
-// anything. It needs no privileges.
-func TestApplyRefuses(t *testing.T) {
-	v4 := first
-	v4.Address = netip.MustParseAddr("192.0.2.1")
-	v4Route := first
-	v4Route.Routes = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
-	for name, nw := range map[string]connect.Network{
-		"no address":   {Routes: first.Routes},
-		"IPv4 address": v4,
-		"IPv4 route":   v4Route,
-	} {
-		if err := netconfig.Apply("lo", nw); err == nil {
-			t.Errorf("%s: Apply succeeded", name)
-		}
-	}
-	if err := netconfig.Apply("lo", first); err == nil {
-		t.Error("Apply succeeded with routes and no route policy")
-	}
-	if err := netconfig.ApplyWithPolicy("no-such-tun", first, policy); err == nil {
-		t.Error("Apply to a missing interface succeeded")
-	}
-}
+// loopback is the loopback interface, which TestApplyRefuses names.
+const loopback = "lo"
 
 // TestApplyLinux applies a network to a real TUN interface, then a second
 // one as after a reconnect, and checks the kernel's view of the interface
@@ -261,76 +208,6 @@ func checkApplied(t *testing.T, name string, nw connect.Network) {
 	}
 }
 
-// offset is the headroom the device needs before each packet: the virtio
-// header on Linux.
-const offset = 16
-
-const (
-	pingTimeout  = 5 * time.Second
-	pingInterval = 100 * time.Millisecond
-)
-
-// ping writes an ICMPv6 echo request into the device, from an address in
-// the network's first route to its address, and waits for the kernel's
-// echo reply to come out of the device.
-//
-// It sends the request at once and again every pingInterval until the
-// deadline. A tunnel interface that Apply has just configured drops the
-// first packets it receives while the kernel finishes bringing it up, so a
-// single request can go unanswered on an interface that answers the next one.
-func ping(t *testing.T, dev connect.Device, nw connect.Network) {
-	t.Helper()
-	remote := nw.Routes[0].Addr().Next().Next()
-	const id, seq = 0x4242, 1
-	request := func() {
-		if _, err := dev.Write([][]byte{echo(offset, remote, nw.Address, 128, id, seq)}, offset); err != nil {
-			t.Fatalf("write echo request: %v", err)
-		}
-	}
-	request()
-
-	got := make(chan error, 1)
-	go func() {
-		n := dev.BatchSize()
-		bufs := make([][]byte, n)
-		for i := range bufs {
-			bufs[i] = make([]byte, offset+65535)
-		}
-		sizes := make([]int, n)
-		for {
-			count, err := dev.Read(bufs, sizes, offset)
-			if err != nil {
-				got <- err
-				return
-			}
-			for i := range count {
-				if isReply(bufs[i][offset:offset+sizes[i]], nw.Address, remote, id, seq) {
-					got <- nil
-					return
-				}
-			}
-		}
-	}()
-	deadline := time.NewTimer(pingTimeout)
-	defer deadline.Stop()
-	retry := time.NewTicker(pingInterval)
-	defer retry.Stop()
-	for {
-		select {
-		case err := <-got:
-			if err != nil {
-				t.Fatalf("read echo reply: %v", err)
-			}
-			return
-		case <-retry.C:
-			request()
-		case <-deadline.C:
-			// The test's deferred Close unblocks the reader.
-			t.Fatalf("no echo reply from %s within %v: %s", nw.Address, pingTimeout, interfaceState(dev))
-		}
-	}
-}
-
 // interfaceState describes the interface behind dev, for a ping that timed
 // out to say whether the address and routes were configured.
 func interfaceState(dev connect.Device) string {
@@ -361,152 +238,6 @@ func interfaceState(dev connect.Device) string {
 	}
 	return fmt.Sprintf("interface %s up=%v mtu=%d addresses=%v routes=%v",
 		name, link.Attrs().Flags&net.FlagUp != 0, link.Attrs().MTU, as, rs)
-}
-
-// echo builds an IPv6 ICMPv6 echo packet of the given type after headroom
-// bytes of headroom.
-func echo(headroom int, src, dst netip.Addr, typ byte, id, seq uint16) []byte {
-	payload := []byte("connect netconfig test")
-	icmp := make([]byte, 8+len(payload))
-	icmp[0] = typ
-	binary.BigEndian.PutUint16(icmp[4:], id)
-	binary.BigEndian.PutUint16(icmp[6:], seq)
-	copy(icmp[8:], payload)
-	binary.BigEndian.PutUint16(icmp[2:], checksum(src, dst, icmp))
-
-	pkt := make([]byte, headroom+40+len(icmp))
-	ip := pkt[headroom:]
-	ip[0] = 6 << 4
-	binary.BigEndian.PutUint16(ip[4:], uint16(len(icmp)))
-	ip[6] = unix.IPPROTO_ICMPV6
-	ip[7] = 64
-	s, d := src.As16(), dst.As16()
-	copy(ip[8:], s[:])
-	copy(ip[24:], d[:])
-	copy(ip[40:], icmp)
-	return pkt
-}
-
-// isReply reports whether pkt is the echo reply from src to dst for id
-// and seq.
-func isReply(pkt []byte, src, dst netip.Addr, id, seq uint16) bool {
-	if len(pkt) < 48 || pkt[0]>>4 != 6 || pkt[6] != unix.IPPROTO_ICMPV6 {
-		return false
-	}
-	s, _ := netip.AddrFromSlice(pkt[8:24])
-	d, _ := netip.AddrFromSlice(pkt[24:40])
-	icmp := pkt[40:]
-	return s == src && d == dst && icmp[0] == 129 &&
-		binary.BigEndian.Uint16(icmp[4:]) == id && binary.BigEndian.Uint16(icmp[6:]) == seq
-}
-
-// checksum computes the ICMPv6 checksum of msg, whose checksum field is
-// zero, over the IPv6 pseudo-header.
-func checksum(src, dst netip.Addr, msg []byte) uint16 {
-	var sum uint32
-	add := func(b []byte) {
-		for i := 0; i+1 < len(b); i += 2 {
-			sum += uint32(binary.BigEndian.Uint16(b[i:]))
-		}
-		if len(b)%2 == 1 {
-			sum += uint32(b[len(b)-1]) << 8
-		}
-	}
-	s, d := src.As16(), dst.As16()
-	add(s[:])
-	add(d[:])
-	var lenNext [8]byte
-	binary.BigEndian.PutUint32(lenNext[:4], uint32(len(msg)))
-	lenNext[7] = unix.IPPROTO_ICMPV6
-	add(lenNext[:])
-	add(msg)
-	for sum>>16 != 0 {
-		sum = sum&0xffff + sum>>16
-	}
-	return ^uint16(sum)
-}
-
-func TestChecksum(t *testing.T) {
-	src := netip.MustParseAddr("fd00:0:1::2")
-	dst := netip.MustParseAddr("fd00:0:1::1:0:1")
-	pkt := echo(0, src, dst, 128, 1, 2)
-	// A packet with a correct checksum sums to zero, checksum included.
-	if got := checksum(src, dst, pkt[40:]); got != 0 {
-		t.Fatalf("checksum over a checksummed message = %#x, want 0", got)
-	}
-	if !isReply(echo(0, src, dst, 129, 1, 2), src, dst, 1, 2) {
-		t.Fatal("isReply refused an echo reply")
-	}
-	if isReply(pkt, src, dst, 1, 2) {
-		t.Fatal("isReply accepted an echo request")
-	}
-}
-
-// TestPingResends checks that ping keeps sending the request until the
-// device answers. A tunnel interface Apply has just configured can drop the
-// first packet it receives, which a single request would read as a failure.
-func TestPingResends(t *testing.T) {
-	dev := newSettleDevice()
-	defer dev.Close()
-	ping(t, dev, first)
-	if got := dev.writeCount(); got < 2 {
-		t.Fatalf("writes = %d, want the request sent again after the first was dropped", got)
-	}
-}
-
-// settleDevice is a device whose kernel drops the first request written to
-// it and answers the ones after it.
-type settleDevice struct {
-	// connect.Device is nil: ping and Close use only the methods below.
-	connect.Device
-	mu      sync.Mutex
-	writes  int
-	replies chan []byte
-	closed  chan struct{}
-}
-
-func newSettleDevice() *settleDevice {
-	return &settleDevice{replies: make(chan []byte, 4), closed: make(chan struct{})}
-}
-
-func (d *settleDevice) writeCount() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.writes
-}
-
-func (d *settleDevice) Name() (string, error) { return "settle0", nil }
-func (d *settleDevice) BatchSize() int        { return 1 }
-func (d *settleDevice) Close() error          { close(d.closed); return nil }
-
-func (d *settleDevice) Write(bufs [][]byte, offset int) (int, error) {
-	d.mu.Lock()
-	d.writes++
-	first := d.writes == 1
-	d.mu.Unlock()
-	if first {
-		// The kernel drops a packet written as the interface comes up.
-		return len(bufs), nil
-	}
-	// Answer as the kernel does: an echo reply from the request's
-	// destination back to its source.
-	pkt := bufs[0]
-	src, _ := netip.AddrFromSlice(pkt[offset+8 : offset+24])
-	dst, _ := netip.AddrFromSlice(pkt[offset+24 : offset+40])
-	id := binary.BigEndian.Uint16(pkt[offset+44:])
-	seq := binary.BigEndian.Uint16(pkt[offset+46:])
-	d.replies <- echo(offset, dst, src, 129, id, seq)
-	return len(bufs), nil
-}
-
-func (d *settleDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
-	select {
-	case pkt := <-d.replies:
-		sizes[0] = copy(bufs[0][offset:], pkt[offset:])
-		return 1, nil
-	case <-d.closed:
-		return 0, net.ErrClosed
-	}
 }
 
 func mustIPNet(s string) *net.IPNet {
