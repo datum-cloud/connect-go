@@ -84,6 +84,30 @@ names a commit you can't release.
    proven by tests that all ran and passed, and names each scenario that
    blocks the release. See [CONFORMANCE.md](CONFORMANCE.md).
 
+4. **Behavior changes are in the release notes.** The notes list the
+   commit subjects since the previous tag, which don't say when existing
+   code behaves differently. Read the changes since the previous tag, and
+   describe each change in behavior that a consumer could trip over, with
+   its effect and what to do about it, in
+   `.github/release-notes/vMAJOR.MINOR.PATCH.md` under a
+   `## Behavior changes` heading. Merge that file to `main` and release a
+   commit that contains it. GoReleaser puts it in the notes after the
+   install instructions. A prerelease uses its version's file
+   (`v0.1.0-rc.1` uses `v0.1.0.md`), and a version with no file gets no
+   hand-written notes. If you release under a different version than the
+   file is named for, rename it first. Check the rendered notes before
+   tagging:
+
+   ```sh
+   yq '.release.header' .goreleaser.yaml > /tmp/header.md
+   GORELEASER_CURRENT_TAG=v0.1.0 go run github.com/goreleaser/goreleaser/v2@v2.20.5 \
+     release --clean --skip=publish,validate --release-header-tmpl /tmp/header.md
+   cat dist/CHANGELOG.md
+   ```
+
+   GoReleaser adds the header to the notes only when it publishes, so the
+   command passes it as a template to show it in `dist/CHANGELOG.md`.
+
 ## Tag and publish
 
 Tag the candidate with a semantic version and push the tag. A prerelease

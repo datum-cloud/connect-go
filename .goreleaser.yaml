@@ -60,12 +60,19 @@ release:
   # A tag with a prerelease suffix (v0.1.0-rc.1) publishes as a prerelease,
   # so it never becomes the latest release.
   prerelease: auto
+  # Hand-written notes for changes the commit subjects don't explain, such
+  # as behavior changes, come from .github/release-notes/vX.Y.Z.md, named
+  # for the version without its prerelease suffix, so v0.1.0-rc.1 and
+  # v0.1.0 share them. A version with no notes file gets none: readFile
+  # returns nothing for a missing file. See RELEASING.md.
   header: |
     Install with:
 
     ```sh
     go get go.datum.net/connect-go@{{ .Tag }}
     ```
+
+    {{ readFile (printf ".github/release-notes/v%d.%d.%d.md" .Major .Minor .Patch) }}
   footer: |
     ## Conformance
 
