@@ -14,9 +14,10 @@ import (
 )
 
 // Ring is a fake Wintun session. Its receive side is a queue of packets the
-// host sent, with a real auto-reset Windows event that Send signals, as
-// Wintun signals its read wait event; a Read of the device waits on that
-// event just as it waits on Wintun's. What the device writes goes to Sent.
+// host sent, with a real manual-reset Windows event that is signaled while
+// the queue holds a packet and reset once a receive finds it empty, as
+// Wintun's read wait event is. A Read of the device waits on that event
+// just as it waits on Wintun's. What the device writes goes to Sent.
 type Ring struct {
 	readWait windows.Handle
 	mu       sync.Mutex
@@ -28,7 +29,7 @@ type Ring struct {
 // New returns an empty ring whose event is closed when t ends.
 func New(t testing.TB) *Ring {
 	t.Helper()
-	h, err := windows.CreateEvent(nil, 0, 0, nil)
+	h, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,8 +40,10 @@ func New(t testing.TB) *Ring {
 // Send queues pkt for the device to read, as the host sending it would.
 func (r *Ring) Send(pkt []byte) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.queue = append(r.queue, append([]byte(nil), pkt...))
-	r.mu.Unlock()
+	// Under the lock, so a receive that finds the queue empty can't reset
+	// the event after this sets it.
 	windows.SetEvent(r.readWait)
 }
 
@@ -58,8 +61,8 @@ func (r *Ring) Sent() <-chan []byte { return r.sent }
 func (r *Ring) ReadWaitEvent() windows.Handle { return r.readWait }
 
 // ReceivePacket takes the next queued packet, or returns
-// ERROR_NO_MORE_ITEMS when there is none, or ERROR_HANDLE_EOF once the
-// session ended.
+// ERROR_NO_MORE_ITEMS, resetting the read wait event, when there is none,
+// or ERROR_HANDLE_EOF once the session ended.
 func (r *Ring) ReceivePacket() ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -67,6 +70,7 @@ func (r *Ring) ReceivePacket() ([]byte, error) {
 		return nil, windows.ERROR_HANDLE_EOF
 	}
 	if len(r.queue) == 0 {
+		windows.ResetEvent(r.readWait)
 		return nil, windows.ERROR_NO_MORE_ITEMS
 	}
 	pkt := r.queue[0]
