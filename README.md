@@ -13,19 +13,27 @@ The library keeps a MASQUE CONNECT-IP ([RFC 9484](https://datatracker.ietf.org/d
 This repository contains only the library. It builds no binaries; applications such as datum-connect build on it in their own repositories, and [examples/](examples) shows how.
 
 > [!WARNING]
-> **Pre-release.** No version is tagged yet, and the API can change in any v0 release. Nobody has run this version against a production provider. See [Known limits](#known-limits).
+> **Pre-release.** The API can change in any v0 release. Nobody has run this version against a production provider. See [Known limits](#known-limits).
 
 ## Install
 
-The module is published at `go.datum.net/connect-go` and resolves through the public Go module proxy, so no `replace` directive or local copy is needed. No release is tagged yet, so install the latest commit on `main`:
+The module is published at `go.datum.net/connect-go` and resolves through the public Go module proxy, so no `replace` directive or local copy is needed. Install the latest release:
+
+```sh
+go get go.datum.net/connect-go@latest
+```
+
+`@latest`, like a plain `go get go.datum.net/connect-go`, resolves to the newest tagged release, or to the newest prerelease if only prereleases are tagged. If the module has no tagged version, it resolves to a pseudo-version of the latest commit on `main` instead, such as `v0.0.0-20261208142858-81321a3e1efb`.
+
+To use changes that aren't in a release yet, install the latest commit on `main`:
 
 ```sh
 go get go.datum.net/connect-go@main
 ```
 
-Go records it as an untagged pseudo-version, such as `v0.0.0-20261208142858-81321a3e1efb`, that pins that commit. Until the first release, `@latest` and a plain `go get go.datum.net/connect-go` resolve to the same pseudo-version. Once the first release is tagged, `go get go.datum.net/connect-go@latest` gets the newest tagged release instead.
+Go records it as a pseudo-version that pins that commit.
 
-The SDK's release version and the SDK contract version it speaks are separate numbers. The release version is the module's Git tag, or the pseudo-version above, and tracks the Go API. The contract version is the wire behavior the client agrees on with a provider, sent as `Galactic-Contract-Version` and reported by `connect.ContractVersion`. This version of the SDK speaks contract 0.2.
+The SDK's release version and the SDK contract version it speaks are separate numbers. The release version is the module's Git tag, or a pseudo-version for an untagged commit, and tracks the Go API. The contract version is the wire behavior the client agrees on with a provider, sent as `Galactic-Contract-Version` and reported by `connect.ContractVersion`. This version of the SDK speaks contract 0.2.
 
 The module needs Go 1.27.4 or later. Its root package is named `connect`, so the import path ends in `connect-go` but code refers to `connect`:
 
