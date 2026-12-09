@@ -146,7 +146,7 @@ func TestRouteMessage(t *testing.T) {
 		t.Errorf("rtm_index = %d, want 0: the route is unscoped", got)
 	}
 	flags := int(ne.Uint32(b[8:]))
-	if want := unix.RTF_UP | unix.RTF_STATIC | unix.RTF_PROTO3; flags != want {
+	if want := unix.RTF_UP | unix.RTF_STATIC | unix.RTF_PROTO1; flags != want {
 		t.Errorf("rtm_flags = %#x, want %#x", flags, want)
 	}
 	if got := ne.Uint32(b[12:]); got != unix.RTA_DST|unix.RTA_GATEWAY|unix.RTA_NETMASK {
@@ -249,7 +249,7 @@ func kernelRoute(dst string, bits, index, flags int) []byte {
 }
 
 func TestParseRoutesKernelForm(t *testing.T) {
-	owned := unix.RTF_UP | unix.RTF_STATIC | unix.RTF_PROTO3
+	owned := unix.RTF_UP | unix.RTF_STATIC | unix.RTF_PROTO1
 	var rib []byte
 	rib = append(rib, kernelRoute("fd20:0:4c::", 48, 9, owned)...)
 	rib = append(rib, kernelRoute("fd00:0:1::", 52, 9, owned)...)

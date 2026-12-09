@@ -18,7 +18,7 @@
 // interface, such as the one tun.Create("utun", mtu) makes. Each route goes
 // out of the interface with no gateway and is unscoped, as "route add
 // -inet6 PREFIX -interface utunN" would make it, and carries the
-// RTF_PROTO3 flag, which marks it as this package's: Clear and a later
+// RTF_PROTO1 flag, which marks it as this package's: Clear and a later
 // Apply remove only routes on the interface with that flag. A /128 route
 // is a host route. The address has prefix length 128 and no duplicate
 // address detection. The kernel removes the interface's routes and

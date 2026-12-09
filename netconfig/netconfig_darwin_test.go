@@ -262,7 +262,7 @@ func checkApplied(t *testing.T, name string, nw connect.Network) {
 	// them.
 	var got, want []string
 	for _, r := range kernelRoutes(t) {
-		if r.index == ifi.Index && r.flags&unix.RTF_PROTO3 != 0 && r.flags&unix.RTF_WASCLONED == 0 {
+		if r.index == ifi.Index && r.flags&unix.RTF_PROTO1 != 0 && r.flags&unix.RTF_WASCLONED == 0 {
 			got = append(got, r.prefix.String())
 		}
 	}

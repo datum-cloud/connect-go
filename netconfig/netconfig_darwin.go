@@ -18,11 +18,15 @@ import (
 
 // On macOS a route has no protocol field to mark its owner, as Linux
 // routes do. This package marks its routes with routeFlagOwned instead:
-// RTF_PROTO3 is a flag the kernel keeps on the route and reports in the
-// routing table, and otherwise ignores. A route counts as this package's
-// only when it also goes straight out of the tunnel interface, with no
-// gateway, and is unscoped.
-const routeFlagOwned = unix.RTF_PROTO3
+// RTF_PROTO1 is a flag the kernel keeps on the route, reports in the
+// routing table, and otherwise ignores (XNU calls it RTF_USETRAILERS and
+// never sets or clears it). RTF_PROTO3 will not do: the IPv6 routing code
+// uses it to mark routes it may expire and clears it from a route the
+// first time it looks the route up. RTF_PROTO2 is RTF_ANNOUNCE, which
+// turns on proxy neighbor discovery. A route counts as this package's only
+// when it also goes straight out of the tunnel interface, with no gateway,
+// was not cloned from another route, and is unscoped.
+const routeFlagOwned = unix.RTF_PROTO1
 
 // routeFlags are the flags of every route this package installs. RTF_HOST
 // is added for a /128.
