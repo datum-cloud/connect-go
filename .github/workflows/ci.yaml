@@ -98,6 +98,49 @@ jobs:
       - name: Run a snapshot release without publishing
         run: goreleaser release --snapshot --clean --skip=publish
 
+  workflows:
+    # Lints the workflows with actionlint and, through it, their inline
+    # scripts with shellcheck, then tests the Release workflow's gates,
+    # including the paths that refuse a commit, against a stub gh.
+    name: Lint workflows and test the release gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # A pinned shellcheck release, checked against its known checksum,
+      # rather than whichever one the runner image carries. Keep the
+      # version in step with SHELLCHECK_VERSION in Taskfile.yaml.
+      - name: Install shellcheck
+        env:
+          VERSION: v0.12.0
+          SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+        run: |
+          archive="shellcheck-${VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/${VERSION}/${archive}"
+          echo "${SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/shellcheck"
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/shellcheck" --strip-components=1
+          echo "$RUNNER_TEMP/shellcheck" >> "$GITHUB_PATH"
+
+      - name: Lint the workflows and scripts
+        run: |
+          shellcheck --version
+          task lint:workflows
+
+      - name: Test the release gates
+        run: task test:release-gates
+
   test-macos:
     # macOS is a v1 target. task ci only cross-compiles for it, so run the
     # tests on a Mac too.

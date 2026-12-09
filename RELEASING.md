@@ -97,6 +97,62 @@ Nothing is published unless every step before GoReleaser passed.
   have cached the tag's commit, so don't reuse a version that anyone could
   have fetched; tag the next patch version instead.
 
+## Dry-run the release
+
+The Release workflow also runs as a dry run, which tags nothing and
+publishes nothing. It runs the same gates as a release, the
+[commit check](.github/scripts/release-commit.sh) and the
+[check-run check](.github/scripts/release-checks.sh), on a commit on
+`main`, runs `task conformance:release` on it, and runs GoReleaser with
+publishing skipped and a version that is never tagged. Its job token can
+only read the repository.
+
+Run one before the first release, and after changing the release
+machinery, from the Actions tab (Release, then "Run workflow"), or:
+
+```sh
+gh workflow run release.yaml -R datum-cloud/connect-go \
+  -f ref="$sha" -f version=v0.1.0
+gh run watch -R datum-cloud/connect-go \
+  "$(gh run list -R datum-cloud/connect-go -w release.yaml -L 1 --json databaseId -q '.[0].databaseId')"
+```
+
+`ref` is the candidate, a commit, branch or tag on `main`; it defaults to
+`main`. `version` is the version to write the notes for. Leave it empty
+for the version after the latest tag with a `-dryrun` suffix, such as
+`v0.1.0-dryrun` while nothing is tagged.
+
+The run's summary shows the release notes GoReleaser wrote, header and
+footer included, and the `release-notes-dry-run` artifact keeps them. The
+dry-run job also checks that the files the release attaches exist. A
+dry run differs from a release in three ways:
+
+- GoReleaser doesn't check that the version is tagged on the commit,
+  since it isn't. The dry run checks the rest of that check, a clean
+  worktree, itself.
+- With no tag, GoReleaser can't find the previous release, so the notes
+  list every commit up to the candidate, read from git. That is what the
+  first release publishes; a later release lists only the commits since
+  the previous tag, with each author's GitHub login.
+- The release files are checked but not attached.
+
+A pull request that changes the Release workflow, its scripts or
+`.goreleaser.yaml` runs the dry run on the `main` commit it is based on,
+with the pull request's own workflow and GoReleaser configuration.
+
+The CI workflow's `Lint workflows and test the release gates` job lints the
+workflows with actionlint and shellcheck, and runs
+[`release-gates-test.sh`](.github/scripts/release-gates-test.sh): it runs
+both gates against a throwaway repository and a stub `gh`, and checks that
+they refuse a commit that isn't on `main`, a version that isn't semantic,
+and a commit with a failed, skipped, cancelled or missing check. To run the
+same locally, with shellcheck installed:
+
+```sh
+task lint:workflows
+task test:release-gates
+```
+
 ## Checking the GoReleaser configuration
 
 The CI workflow's `GoReleaser snapshot` job runs `goreleaser check` and a
