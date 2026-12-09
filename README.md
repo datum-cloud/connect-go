@@ -23,7 +23,7 @@ The module is published at `go.datum.net/connect-go` and resolves through the pu
 go get go.datum.net/connect-go@latest
 ```
 
-`@latest`, like a plain `go get go.datum.net/connect-go`, resolves to the newest tagged release. If the module has no tagged release, it resolves to a pseudo-version of the latest commit on `main` instead, such as `v0.0.0-20261208142858-81321a3e1efb`.
+`@latest`, like a plain `go get go.datum.net/connect-go`, resolves to the newest tagged release, or to the newest prerelease if only prereleases are tagged. If the module has no tagged version, it resolves to a pseudo-version of the latest commit on `main` instead, such as `v0.0.0-20261208142858-81321a3e1efb`.
 
 To use changes that aren't in a release yet, install the latest commit on `main`:
 

@@ -24,13 +24,24 @@ it, as well as the steps below:
   must describe the code being tagged.
 - [ ] **Choose a v0 version**, such as `v0.1.0`. A v0 release lets the API
   change; `v1.0.0` promises that it won't.
+- [ ] **Add the release notes file** for that version under
+  `.github/release-notes/`, with the behavior changes since the
+  pseudo-versions consumers have used. See "Before you tag".
+- [ ] **Dry-run the release** of the candidate with that version, and read
+  the notes it writes. See "Dry-run the release".
 
-After the Release workflow has published it, check that the module proxy
-serves the tag as the latest version:
+After the Release workflow has published it, check what `@latest`
+resolves to:
 
 ```sh
 GOPROXY=https://proxy.golang.org go list -m go.datum.net/connect-go@latest
 ```
+
+For a release tag such as `v0.1.0`, it prints that tag. Go prefers a
+release to a prerelease, but with no release tagged it takes the newest
+prerelease, so a first tag of `v0.1.0-rc.1` also moves `@latest` off
+`main`'s pseudo-version, to the release candidate. Review the README with
+that in mind before tagging a release candidate first.
 
 ## Before you tag
 
