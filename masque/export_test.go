@@ -4,7 +4,11 @@
 
 package masque
 
-import "time"
+import (
+	"context"
+	"net/netip"
+	"time"
+)
 
 // ShortenNetworkWaits shortens how long a new session waits for the
 // provider's address assignment and routes, for the tests in package
@@ -36,4 +40,22 @@ func LengthenReleaseWait(d time.Duration) (restore func()) {
 	old := releaseWait
 	releaseWait = d
 	return func() { releaseWait = old }
+}
+
+// WithGatewayLookup returns a copy of c that resolves its endpoint's host
+// with lookup instead of the system resolver, for the tests in package
+// masque_test.
+func WithGatewayLookup(c Config, lookup func(ctx context.Context, host string) ([]netip.Addr, error)) Config {
+	c.lookup = lookup
+	return c
+}
+
+// SetGatewayAttemptDelay sets how long an attempt to one gateway address
+// runs before the next starts alongside it, for the tests in package
+// masque_test, and returns the function that restores it. Tests that call
+// it must not run in parallel with tests that open sessions.
+func SetGatewayAttemptDelay(d time.Duration) (restore func()) {
+	old := gatewayAttemptDelay
+	gatewayAttemptDelay = d
+	return func() { gatewayAttemptDelay = old }
 }

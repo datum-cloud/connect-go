@@ -1,0 +1,381 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+package masque
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/quic-go/quic-go"
+)
+
+// The provider balances clients across its replicas by the client's IP
+// address, so that a client's HTTP/3 and HTTP/2 sessions reach the same
+// replica. A session that reaches another replica than the session before
+// it is refused until the first replica releases the client. On a
+// dual-stack host, Go's own dialers pick different families for the two
+// versions: quic.DialAddr resolves to the first IPv4 address, while a
+// net.Dialer on "tcp" prefers what the resolver lists first, usually IPv6.
+// The provider then sees two client addresses.
+//
+// So the client picks the gateway address itself, the same way for both
+// versions:
+//
+//   - It resolves the endpoint's host once per connection attempt cycle (the
+//     HTTP/3 attempt and the HTTP/2 fallback after it, or one move back to
+//     HTTP/3) and keeps the resolver's order, which sorts by RFC 6724 and so
+//     puts IPv6 first only on a host that can reach IPv6. The family of the
+//     first address is the one a plain dual-stack TCP dial would use.
+//   - The address that last completed a QUIC or TLS handshake goes first,
+//     on reconnects and on fallback between versions, for as long as the
+//     resolver still returns it. A refusal such as a 503 comes after the
+//     handshake, so it keeps the address; only a failed handshake lets
+//     another address win.
+//   - The other addresses follow, alternating families, starting with the
+//     first address's family (RFC 8305). Each attempt has
+//     gatewayAttemptDelay to itself before the next one starts alongside it,
+//     or the next starts at once when it fails, so a black-holed family
+//     costs that delay rather than the whole dial timeout. The first
+//     handshake to finish wins and the rest are closed before any request
+//     is sent on them.
+//
+// An endpoint that is an IP address is dialed as it is.
+
+// gatewayAttemptDelay is how long an attempt to one gateway address runs on
+// its own before the next address is tried alongside it. It covers the whole
+// handshake, not only the TCP connect, so it is longer than net.Dialer's
+// 300 ms: a slow but working path should not lose to the other family,
+// which would move the client to another replica. A variable so tests can
+// shorten it.
+var gatewayAttemptDelay = time.Second
+
+// gatewayStaleUse is how long a driver keeps using its last resolution of
+// the gateway when a new lookup fails.
+const gatewayStaleUse = 10 * time.Minute
+
+// gatewayReuse bounds how long one resolution serves the attempts of one
+// cycle.
+const gatewayReuse = time.Minute
+
+// lookupFunc resolves a host name to its addresses, in the resolver's order.
+type lookupFunc func(ctx context.Context, host string) ([]netip.Addr, error)
+
+func defaultLookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// gatewayBook is what a driver remembers about the gateway's addresses
+// across its sessions: the last resolution and the address that last
+// completed a handshake. Its methods are safe on a nil book, which
+// remembers nothing; Dial on its own uses none.
+type gatewayBook struct {
+	mu         sync.Mutex
+	host       string
+	addrs      []netip.Addr // the last resolution, normalized, in the resolver's order
+	resolvedAt time.Time
+	fresh      bool // addrs serve the current attempt cycle, which took them at cycleAt
+	cycleAt    time.Time
+	last       netip.Addr // the address that last completed a handshake
+}
+
+// newCycle starts a connection attempt cycle: its first dial resolves the
+// host again.
+func (b *gatewayBook) newCycle() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.fresh = false
+	b.mu.Unlock()
+}
+
+// forget drops everything the book learned, as when the host's network
+// changed.
+func (b *gatewayBook) forget() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.addrs, b.resolvedAt, b.fresh, b.last = nil, time.Time{}, false, netip.Addr{}
+	b.mu.Unlock()
+}
+
+// connected records that a handshake with a completed.
+func (b *gatewayBook) connected(a netip.Addr) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.last = a
+	b.mu.Unlock()
+}
+
+// remembered is the address that last completed a handshake, if any.
+func (b *gatewayBook) remembered() netip.Addr {
+	if b == nil {
+		return netip.Addr{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.last
+}
+
+// resolve returns host's addresses and the address to try first, from this
+// cycle's resolution if there is one and a new lookup otherwise.
+func (b *gatewayBook) resolve(ctx context.Context, host string, lookup lookupFunc) ([]netip.Addr, netip.Addr, error) {
+	if b == nil {
+		addrs, err := lookupGateway(ctx, host, lookup)
+		return addrs, netip.Addr{}, err
+	}
+	b.mu.Lock()
+	if b.host != host {
+		b.host, b.addrs, b.resolvedAt, b.fresh, b.last = host, nil, time.Time{}, false, netip.Addr{}
+	}
+	if b.fresh && time.Since(b.cycleAt) < gatewayReuse {
+		addrs, last := b.addrs, b.last
+		b.mu.Unlock()
+		return addrs, last, nil
+	}
+	b.mu.Unlock()
+
+	addrs, err := lookupGateway(ctx, host, lookup)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil {
+		if len(b.addrs) > 0 && time.Since(b.resolvedAt) < gatewayStaleUse && ctx.Err() == nil {
+			// The resolver is down; the gateway probably hasn't moved. The
+			// rest of this cycle doesn't ask the resolver again.
+			b.fresh, b.cycleAt = true, time.Now()
+			return b.addrs, b.last, nil
+		}
+		return nil, netip.Addr{}, err
+	}
+	now := time.Now()
+	b.addrs, b.resolvedAt, b.fresh, b.cycleAt = addrs, now, true, now
+	if b.last.IsValid() && !slices.Contains(addrs, b.last) {
+		// The gateway no longer has this address.
+		b.last = netip.Addr{}
+	}
+	return addrs, b.last, nil
+}
+
+// lookupGateway resolves host and normalizes the result: IPv4-mapped
+// addresses as IPv4, without duplicates, in the resolver's order.
+func lookupGateway(ctx context.Context, host string, lookup lookupFunc) ([]netip.Addr, error) {
+	if lookup == nil {
+		lookup = defaultLookup
+	}
+	found, err := lookup(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]netip.Addr, 0, len(found))
+	for _, a := range found {
+		if a = a.Unmap(); a.IsValid() && !slices.Contains(addrs, a) {
+			addrs = append(addrs, a)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("lookup %s: no addresses", host)
+	}
+	return addrs, nil
+}
+
+// orderGateway returns the order to try addrs in: first, if it is one of
+// them, or else the first address; then the rest, alternating families,
+// starting with first's family.
+func orderGateway(addrs []netip.Addr, first netip.Addr, port uint16) []netip.AddrPort {
+	if !first.IsValid() || !slices.Contains(addrs, first) {
+		first = addrs[0]
+	}
+	primary := []netip.Addr{first}
+	var other []netip.Addr
+	for _, a := range addrs {
+		switch {
+		case a == first:
+		case a.Is4() == first.Is4():
+			primary = append(primary, a)
+		default:
+			other = append(other, a)
+		}
+	}
+	out := make([]netip.AddrPort, 0, len(addrs))
+	for i := 0; i < len(primary) || i < len(other); i++ {
+		if i < len(primary) {
+			out = append(out, netip.AddrPortFrom(primary[i], port))
+		}
+		if i < len(other) {
+			out = append(out, netip.AddrPortFrom(other[i], port))
+		}
+	}
+	return out
+}
+
+// gatewayAddrs returns the addresses to dial for c.Endpoint, in the order to
+// try them. An IP address is the only one.
+func (c Config) gatewayAddrs(ctx context.Context) ([]netip.AddrPort, error) {
+	host, portText, err := net.SplitHostPort(c.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return nil, fmt.Errorf("port %q: %w", portText, err)
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		return []netip.AddrPort{netip.AddrPortFrom(a.Unmap(), uint16(port))}, nil
+	}
+	addrs, first, err := c.gateway.resolve(ctx, host, c.lookup)
+	if err != nil {
+		return nil, err
+	}
+	return orderGateway(addrs, first, uint16(port)), nil
+}
+
+// dialGatewayQUIC opens a QUIC connection to the gateway on a UDP socket of
+// the chosen address's family. ServerName, not the address, is what TLS
+// sends and verifies.
+func dialGatewayQUIC(ctx context.Context, cfg Config, tlsConf *tls.Config, qconf *quic.Config) (*quic.Conn, error) {
+	addrs, err := cfg.gatewayAddrs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	qconn, a, err := raceGateway(ctx, addrs, func(ctx context.Context, a netip.AddrPort) (*quic.Conn, error) {
+		network := "udp4"
+		if a.Addr().Is6() {
+			network = "udp6"
+		}
+		pc, err := net.ListenUDP(network, nil)
+		if err != nil {
+			return nil, err
+		}
+		qconn, err := quic.Dial(ctx, pc, net.UDPAddrFromAddrPort(a), tlsConf.Clone(), qconf.Clone())
+		if err != nil {
+			_ = pc.Close()
+			return nil, err
+		}
+		// quic.Dial leaves the socket to its caller; it closes once the
+		// connection has sent its last packet.
+		context.AfterFunc(qconn.Context(), func() { _ = pc.Close() })
+		return qconn, nil
+	}, func(qconn *quic.Conn) { _ = qconn.CloseWithError(0, "") })
+	if err != nil {
+		return nil, err
+	}
+	cfg.gateway.connected(a.Addr())
+	return qconn, nil
+}
+
+// dialGatewayTLS opens a TLS connection over TCP to the gateway. ServerName,
+// not the address, is what TLS sends and verifies.
+func dialGatewayTLS(ctx context.Context, cfg Config, tlsConf *tls.Config) (*tls.Conn, error) {
+	addrs, err := cfg.gatewayAddrs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tc, a, err := raceGateway(ctx, addrs, func(ctx context.Context, a netip.AddrPort) (*tls.Conn, error) {
+		nc, err := (&net.Dialer{}).DialContext(ctx, "tcp", a.String())
+		if err != nil {
+			return nil, err
+		}
+		tc := tls.Client(nc, tlsConf.Clone())
+		if err := tc.HandshakeContext(ctx); err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
+		return tc, nil
+	}, func(tc *tls.Conn) { _ = tc.Close() })
+	if err != nil {
+		return nil, err
+	}
+	cfg.gateway.connected(a.Addr())
+	return tc, nil
+}
+
+// raceGateway dials addrs in order, giving each attempt gatewayAttemptDelay
+// before the next starts alongside it, or starting the next at once when an
+// attempt fails. It returns the first connection established and the
+// address it reached, and closes any other that is established later. With
+// one address, its error is the dial's own.
+func raceGateway[C any](ctx context.Context, addrs []netip.AddrPort, dial func(context.Context, netip.AddrPort) (C, error), discard func(C)) (C, netip.AddrPort, error) {
+	var zero C
+	if len(addrs) == 1 {
+		c, err := dial(ctx, addrs[0])
+		return c, addrs[0], err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		conn C
+		addr netip.AddrPort
+		err  error
+	}
+	results := make(chan result, len(addrs))
+	next, running := 0, 0
+	start := func() {
+		a := addrs[next]
+		next++
+		running++
+		go func() {
+			c, err := dial(ctx, a)
+			results <- result{c, a, err}
+		}()
+	}
+	// drain closes what the attempts still running establish after the race
+	// is over.
+	drain := func() {
+		if running == 0 {
+			return
+		}
+		go func(n int) {
+			for range n {
+				if r := <-results; r.err == nil {
+					discard(r.conn)
+				}
+			}
+		}(running)
+	}
+
+	timer := time.NewTimer(gatewayAttemptDelay)
+	defer timer.Stop()
+	start()
+	var errs []error
+	for {
+		select {
+		case <-ctx.Done():
+			drain()
+			return zero, netip.AddrPort{}, errors.Join(append(errs, context.Cause(ctx))...)
+		case <-timer.C:
+			if next < len(addrs) {
+				start()
+				timer.Reset(gatewayAttemptDelay)
+			}
+		case r := <-results:
+			running--
+			if r.err == nil {
+				cancel()
+				drain()
+				return r.conn, r.addr, nil
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", r.addr, r.err))
+			if next < len(addrs) {
+				start()
+				timer.Reset(gatewayAttemptDelay)
+			} else if running == 0 {
+				return zero, netip.AddrPort{}, errors.Join(errs...)
+			}
+		}
+	}
+}

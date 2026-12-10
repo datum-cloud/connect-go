@@ -88,6 +88,7 @@ func newDriver(cfg Config) (*driver, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.gateway = &gatewayBook{}
 	return &driver{cfg: cfg, dial: Dial, handoff: handoffGrace, h3Wait: max(cfg.H3Retry, 0)}, nil
 }
 
@@ -127,8 +128,10 @@ func (d *driver) Close() error {
 }
 
 // NetworkChanged forgets what the driver learned about the host's network:
-// that HTTP/3 failed, and how long to wait before moving back to it.
+// that HTTP/3 failed, how long to wait before moving back to it, and which
+// gateway address answered.
 func (d *driver) NetworkChanged() {
+	d.cfg.gateway.forget()
 	d.mu.Lock()
 	d.h3Next = time.Time{}
 	d.h3Wait = max(d.cfg.H3Retry, 0)
@@ -218,8 +221,10 @@ func countDrops(s Session, r connect.Reporter) {
 
 // connect opens a session on the first HTTP version that admits it. fallback
 // is true when HTTP/3 was tried, or skipped while it backs off, and HTTP/2
-// used instead.
+// used instead. Both versions dial from one resolution of the gateway, and
+// HTTP/2 tries first the address HTTP/3 reached.
 func (d *driver) connect(ctx context.Context, cfg Config, token string, log *slog.Logger) (Session, bool, error) {
+	cfg.gateway.newCycle()
 	versions := []HTTP{HTTPH3, HTTPH2}
 	skipped := false
 	switch cfg.HTTP {
@@ -465,6 +470,7 @@ func (d *driver) forward(ctx context.Context, cfg Config, first Session, reporte
 		case <-retryC:
 			retryC = nil
 			upgrading = true
+			cfg.gateway.newCycle()
 			wg.Go(func() {
 				s, err := d.dial(ctx, cfg, HTTPH3, token)
 				select {
