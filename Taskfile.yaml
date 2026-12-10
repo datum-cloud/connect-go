@@ -4,7 +4,7 @@ version: '3'
 # (copy .env.example).
 dotenv: ['.env']
 
-# go.mod requires Go 1.27.4. "auto" lets an older installed Go fetch that
+# go.mod requires Go 1.27.5. "auto" lets an older installed Go fetch that
 # toolchain instead of failing, including where the distribution's Go
 # defaults to GOTOOLCHAIN=local (Fedora does). Set GOTOOLCHAIN to override.
 env:
