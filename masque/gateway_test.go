@@ -610,29 +610,89 @@ func TestGatewayForgetDropsInFlight(t *testing.T) {
 	}
 }
 
-// Attempts that hang start one delay apart, up to gatewayMaxAttempts at
-// once; the next address starts when one of them fails.
-func TestRaceGatewayCapsAttempts(t *testing.T) {
-	shortenAttemptDelay(t, time.Millisecond)
+// shortenAttemptLimit sets gatewayAttemptLimit for one test.
+func shortenAttemptLimit(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := gatewayAttemptLimit
+	gatewayAttemptLimit = d
+	t.Cleanup(func() { gatewayAttemptLimit = old })
+}
+
+// testGatewayAddrs returns n documentation addresses on port 443.
+func testGatewayAddrs(n int) []netip.AddrPort {
 	var addrs []netip.AddrPort
-	for i := range 6 {
+	for i := range n {
 		addrs = append(addrs, netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), 443))
 	}
+	return addrs
+}
+
+// attemptTracker records what raceGateway's attempts do: the most that
+// were live at once, a live attempt being one whose context is not yet
+// cancelled, and how many dials have not returned.
+type attemptTracker struct {
+	mu       sync.Mutex
+	ctxs     []context.Context
+	peak     int
+	inFlight atomic.Int32
+}
+
+// enter records the start of a dial; the caller defers the function it
+// returns.
+func (r *attemptTracker) enter(ctx context.Context) func() {
+	r.inFlight.Add(1)
+	r.mu.Lock()
+	r.ctxs = append(r.ctxs, ctx)
+	live := 0
+	for _, c := range r.ctxs {
+		if c.Err() == nil {
+			live++
+		}
+	}
+	r.peak = max(r.peak, live)
+	r.mu.Unlock()
+	return func() { r.inFlight.Add(-1) }
+}
+
+func (r *attemptTracker) check(t *testing.T) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.peak > gatewayMaxAttempts {
+		t.Errorf("%d attempts were live at once, want at most %d", r.peak, gatewayMaxAttempts)
+	}
+	if n := r.inFlight.Load(); n != 0 {
+		t.Errorf("%d dials still running after the race returned", n)
+	}
+}
+
+// Attempts that hang start one delay apart, up to gatewayMaxAttempts at
+// once; the next address starts when one of them fails.
+func TestRaceGatewayBoundsAttempts(t *testing.T) {
+	shortenAttemptDelay(t, time.Millisecond)
+	shortenAttemptLimit(t, time.Hour)
+	addrs := testGatewayAddrs(6)
+	var tr attemptTracker
 	started := make(chan netip.AddrPort, len(addrs))
 	fail := make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	var raceErr error
-	// The race reads gatewayAttemptDelay until it returns, so it ends
-	// before the delay is restored, even when the test fails early.
+	// The race reads the shortened durations until it returns, so it ends
+	// before they are restored, even when the test fails early.
 	t.Cleanup(func() { cancel(); <-done })
 	go func() {
 		defer close(done)
 		_, _, raceErr = raceGateway(ctx, addrs, func(ctx context.Context, a netip.AddrPort) (string, error) {
+			defer tr.enter(ctx)()
 			started <- a
 			if a == addrs[0] {
-				<-fail
-				return "", errors.New("refused")
+				select {
+				case <-fail:
+					return "", errors.New("refused")
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
 			}
 			<-ctx.Done()
 			return "", ctx.Err()
@@ -657,29 +717,102 @@ func TestRaceGatewayCapsAttempts(t *testing.T) {
 	if raceErr == nil {
 		t.Error("race succeeded with every attempt failing")
 	}
+	tr.check(t)
 }
 
-// A connection established after another won the race is closed.
+// When the first addresses hang, as HTTP/2 to a black-holed address does
+// until the dial timeout, each gives way after gatewayAttemptLimit, so a
+// reachable address further down the list is still tried. Each attempt
+// given up is cancelled before the next starts, and a connection it
+// established anyway is closed before the race returns.
+func TestRaceGatewayGivesUpHungAttempts(t *testing.T) {
+	shortenAttemptDelay(t, time.Millisecond)
+	shortenAttemptLimit(t, 20*time.Millisecond)
+	addrs := testGatewayAddrs(5)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var tr attemptTracker
+	var discarded atomic.Int32
+	start := time.Now()
+	got, addr, err := raceGateway(ctx, addrs, func(ctx context.Context, a netip.AddrPort) (string, error) {
+		defer tr.enter(ctx)()
+		if a == addrs[3] {
+			// Late enough that the attempts given up first have
+			// reported back.
+			time.Sleep(100 * time.Millisecond)
+			return a.String(), nil
+		}
+		<-ctx.Done()
+		// A handshake that finished as the cancel arrived, after a
+		// moment to close down.
+		time.Sleep(5 * time.Millisecond)
+		return a.String(), nil
+	}, func(string) { discarded.Add(1) })
+	if err != nil || addr != addrs[3] || got != addrs[3].String() {
+		t.Fatalf("race = %q, %v, %v after %v; want the fourth address", got, addr, err, time.Since(start))
+	}
+	if n := discarded.Load(); n != int32(len(addrs)-1) {
+		t.Errorf("closed %d connections of the other attempts by return, want %d", n, len(addrs)-1)
+	}
+	tr.check(t)
+}
+
+// Once no address is left untried, the attempts still running are not cut
+// off: a slow handshake that is the only one to succeed still wins.
+func TestRaceGatewaySlowSoleAddress(t *testing.T) {
+	shortenAttemptDelay(t, time.Millisecond)
+	shortenAttemptLimit(t, 20*time.Millisecond)
+	for _, tc := range []struct {
+		name string
+		slow int
+		// others is what the addresses other than the slow one do.
+		others func(ctx context.Context) error
+	}{
+		{"others hang", 4, func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }},
+		{"others refuse", 0, func(context.Context) error { return errors.New("refused") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addrs := testGatewayAddrs(5)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			var tr attemptTracker
+			got, addr, err := raceGateway(ctx, addrs, func(ctx context.Context, a netip.AddrPort) (string, error) {
+				defer tr.enter(ctx)()
+				if a != addrs[tc.slow] {
+					return "", tc.others(ctx)
+				}
+				select {
+				case <-time.After(5 * gatewayAttemptLimit):
+					return a.String(), nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}, func(string) {})
+			if err != nil || addr != addrs[tc.slow] || got != addrs[tc.slow].String() {
+				t.Fatalf("race = %q, %v, %v; want %v", got, addr, err, addrs[tc.slow])
+			}
+			tr.check(t)
+		})
+	}
+}
+
+// A connection established after another won the race is closed before the
+// race returns.
 func TestRaceGatewayClosesLateWinners(t *testing.T) {
 	shortenAttemptDelay(t, 10*time.Millisecond)
 	addrs := []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:443"), netip.MustParseAddrPort("192.0.2.1:443")}
-	release := make(chan struct{})
 	var discarded atomic.Int32
 	got, addr, err := raceGateway(t.Context(), addrs, func(ctx context.Context, a netip.AddrPort) (string, error) {
 		if a == addrs[0] {
-			<-release // slow, and ignores ctx, as a handshake about to finish would
+			// A handshake that finished as the cancel arrived.
+			<-ctx.Done()
 		}
 		return a.String(), nil
 	}, func(string) { discarded.Add(1) })
 	if err != nil || addr != addrs[1] || got != addrs[1].String() {
 		t.Fatalf("race = %q, %v, %v; want the second address", got, addr, err)
 	}
-	close(release)
-	deadline := time.Now().Add(2 * time.Second)
-	for discarded.Load() != 1 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
 	if n := discarded.Load(); n != 1 {
-		t.Errorf("discarded %d late connections, want 1", n)
+		t.Errorf("closed %d late connections by return, want 1", n)
 	}
 }

@@ -46,10 +46,16 @@ import (
 //     gatewayAttemptDelay to itself before the next one starts alongside it,
 //     or the next starts at once when it fails, so a black-holed address
 //     costs that delay rather than the whole dial timeout. The delay is per
-//     address, not per family: while the attempts hang, the Nth address
-//     starts about N-1 delays in, within the dial timeout, and at most
-//     gatewayMaxAttempts run at once. The first handshake to finish wins
-//     and the rest are closed before any request is sent on them.
+//     address, not per family. At most gatewayMaxAttempts run at once;
+//     while that many hang and addresses remain untried, the oldest is
+//     cancelled after gatewayAttemptLimit to make room for the next. With
+//     the defaults and every attempt hanging, the first three addresses
+//     start at 0, 1 and 2 s, the next three at 5, 6 and 7 s, and the three
+//     after them at 10, 11 and 12 s, so the default 15 s dial timeout
+//     reaches the ninth address. The attempts started once no address is
+//     left untried run until the dial timeout. The first handshake to
+//     finish wins and the rest are cancelled, or closed if they connected,
+//     before any request is sent on them.
 //
 // An endpoint that is an IP address is dialed as it is.
 
@@ -61,9 +67,19 @@ import (
 // shorten it.
 var gatewayAttemptDelay = time.Second
 
-// gatewayMaxAttempts is how many attempts may run at once. A further
-// address waits for one of them to fail.
+// gatewayMaxAttempts is how many attempts may run at once, so that a long
+// address list does not open many connections together. A further address
+// waits for one of them to fail or to reach gatewayAttemptLimit.
 const gatewayMaxAttempts = 3
+
+// gatewayAttemptLimit is how long an attempt may run while it holds one of
+// the gatewayMaxAttempts slots that an untried address is waiting for. It
+// matches QUIC's default handshake idle timeout, so an HTTP/3 attempt that
+// would succeed has usually done so by then, and an HTTP/2 attempt to a
+// black-holed address, which would otherwise hang until the dial timeout,
+// gives way. An attempt is never cut off for this once no address is left
+// untried. A variable so tests can shorten it.
+var gatewayAttemptLimit = 5 * time.Second
 
 // gatewayStaleUse is how long a driver keeps using its last resolution of
 // the gateway when a new lookup fails.
@@ -335,11 +351,17 @@ func dialGatewayTLS(ctx context.Context, cfg Config, tlsConf *tls.Config) (*tls.
 	return tc, nil
 }
 
-// raceGateway dials addrs in order, giving each attempt gatewayAttemptDelay
-// before the next starts alongside it, or starting the next at once when an
-// attempt fails, with at most gatewayMaxAttempts running. It returns the first connection established and the
-// address it reached, and closes any other that is established later. With
-// one address, its error is the dial's own.
+// raceGateway dials addrs in order and returns the first connection
+// established and the address it reached. Each attempt has
+// gatewayAttemptDelay to itself before the next address starts alongside
+// it, and the next starts at once when an attempt fails. At most
+// gatewayMaxAttempts run at once; while that many run and addresses remain
+// untried, the oldest is cancelled once it has run for gatewayAttemptLimit,
+// so that the next address can start. The attempts started last, when no
+// address is left untried, run until ctx ends. Before it returns,
+// raceGateway cancels every other attempt, waits for each to end, and closes
+// any connection one of them established. With one address, its error is
+// the dial's own.
 func raceGateway[C any](ctx context.Context, addrs []netip.AddrPort, dial func(context.Context, netip.AddrPort) (C, error), discard func(C)) (C, netip.AddrPort, error) {
 	var zero C
 	if len(addrs) == 1 {
@@ -349,63 +371,105 @@ func raceGateway[C any](ctx context.Context, addrs []netip.AddrPort, dial func(c
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	type attempt struct {
+		addr    netip.AddrPort
+		started time.Time
+		cancel  context.CancelFunc
+	}
 	type result struct {
+		att  *attempt
 		conn C
-		addr netip.AddrPort
 		err  error
 	}
+	delay, limit := gatewayAttemptDelay, gatewayAttemptLimit
 	results := make(chan result, len(addrs))
-	next, running := 0, 0
-	start := func() {
-		a := addrs[next]
+	var (
+		wg        sync.WaitGroup
+		next      int
+		lastStart time.Time
+		// running holds the attempts not yet failed or given up, oldest
+		// first. Given-up attempts still send their result.
+		running []*attempt
+	)
+	start := func(now time.Time) {
+		actx, acancel := context.WithCancel(ctx)
+		att := &attempt{addrs[next], now, acancel}
 		next++
-		running++
-		go func() {
-			c, err := dial(ctx, a)
-			results <- result{c, a, err}
-		}()
+		lastStart = now
+		running = append(running, att)
+		wg.Go(func() {
+			c, err := dial(actx, att.addr)
+			results <- result{att, c, err}
+		})
 	}
-	// drain closes what the attempts still running establish after the race
-	// is over.
-	drain := func() {
-		if running == 0 {
-			return
-		}
-		go func(n int) {
-			for range n {
-				if r := <-results; r.err == nil {
-					discard(r.conn)
-				}
+	// finish cancels what still runs, waits for every attempt to end, and
+	// closes the connections the losers established.
+	finish := func() {
+		cancel()
+		wg.Wait()
+		close(results)
+		for r := range results {
+			if r.err == nil {
+				discard(r.conn)
 			}
-		}(running)
+		}
 	}
 
-	timer := time.NewTimer(gatewayAttemptDelay)
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
-	start()
+	start(time.Now())
 	var errs []error
 	for {
+		// Wake for the next start: the stagger with a free slot, or the
+		// oldest attempt's limit with none. With no address left untried,
+		// nothing is given up and only a result or ctx ends the wait.
+		var wake <-chan time.Time
+		if next < len(addrs) {
+			at := lastStart.Add(delay)
+			if len(running) >= gatewayMaxAttempts {
+				at = running[0].started.Add(limit)
+			}
+			timer.Reset(time.Until(at))
+			wake = timer.C
+		}
 		select {
 		case <-ctx.Done():
-			drain()
+			finish()
 			return zero, netip.AddrPort{}, errors.Join(append(errs, context.Cause(ctx))...)
-		case <-timer.C:
-			if next < len(addrs) && running < gatewayMaxAttempts {
-				start()
-				timer.Reset(gatewayAttemptDelay)
+		case now := <-wake:
+			if len(running) >= gatewayMaxAttempts {
+				if now.Before(running[0].started.Add(limit)) {
+					continue
+				}
+				old := running[0]
+				running = running[1:]
+				old.cancel()
+				errs = append(errs, fmt.Errorf("%s: no handshake within %v", old.addr, limit))
+			} else if now.Before(lastStart.Add(delay)) {
+				continue
 			}
+			start(now)
 		case r := <-results:
-			running--
-			if r.err == nil {
-				cancel()
-				drain()
-				return r.conn, r.addr, nil
+			r.att.cancel()
+			i := slices.Index(running, r.att)
+			if i < 0 {
+				// An attempt given up already, which may have
+				// connected before it saw the cancel.
+				if r.err == nil {
+					discard(r.conn)
+				}
+				continue
 			}
-			errs = append(errs, fmt.Errorf("%s: %w", r.addr, r.err))
+			running = slices.Delete(running, i, i+1)
+			if r.err == nil {
+				finish()
+				return r.conn, r.att.addr, nil
+			}
+			errs = append(errs, fmt.Errorf("%s: %w", r.att.addr, r.err))
 			if next < len(addrs) {
-				start()
-				timer.Reset(gatewayAttemptDelay)
-			} else if running == 0 {
+				start(time.Now())
+			} else if len(running) == 0 {
+				finish()
 				return zero, netip.AddrPort{}, errors.Join(errs...)
 			}
 		}
