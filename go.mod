@@ -3,6 +3,7 @@ module go.datum.net/connect-go
 go 1.27.4
 
 require (
+	github.com/dunglas/httpsfv v1.1.1
 	github.com/quic-go/connect-ip-go v0.8.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/vishvananda/netlink v1.3.1
@@ -14,7 +15,6 @@ require (
 )
 
 require (
-	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/vishvananda/netns v0.0.5 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
