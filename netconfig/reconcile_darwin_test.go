@@ -429,21 +429,23 @@ func TestApplyFakeRollsBack(t *testing.T) {
 
 // TestApplyFakeOwnAddressRoute applies a network whose routes include its
 // own address and a cloned route's destination, twice. The kernel's route
-// to the address and the clone are neither conflicts nor routes to add.
+// to the address and the clone are neither conflicts nor routes to add. A
+// wider route written with the address, a /127 here, is still added.
 func TestApplyFakeOwnAddressRoute(t *testing.T) {
 	k := newFakeKernel()
 	peer := netip.MustParsePrefix("fd20:0:99::5/128")
 	k.table = []routeEntry{{prefix: peer, index: 20, flags: routeFlags | unix.RTF_HOST | unix.RTF_WASCLONED, linkGateway: true}}
 	useFake(t, k)
 	nw := testFirst
-	nw.Routes = append(slices.Clone(testFirst.Routes), netip.PrefixFrom(nw.Address, 128), peer)
+	wider := netip.PrefixFrom(nw.Address, 127)
+	nw.Routes = append(slices.Clone(testFirst.Routes), netip.PrefixFrom(nw.Address, 128), peer, wider)
 	for i := range 2 {
 		if err := ApplyWithPolicy("utun1000", nw, testPolicy); err != nil {
 			t.Fatalf("Apply (%d): %v", i+1, err)
 		}
 	}
 	applied := nw
-	applied.Routes = append(slices.Clone(testFirst.Routes), peer)
+	applied.Routes = append(slices.Clone(testFirst.Routes), peer, wider.Masked())
 	checkFake(t, k, applied)
 	if !slices.Contains(k.table, localRoute(nw.Address)) {
 		t.Errorf("Apply removed the kernel's route to the address: %v", k.table)
