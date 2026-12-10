@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dunglas/httpsfv"
+
 	connect "go.datum.net/connect-go/internal/core"
 )
 
@@ -81,6 +83,12 @@ type StatusError struct {
 	// Versions lists the contract versions in the response's
 	// galactic-contract-versions header, when it has one.
 	Versions []string
+	// ProxyError is the error type in the response's Proxy-Status header
+	// (RFC 9209), such as http_request_denied, when it has one.
+	ProxyError string
+	// ProxyDetails is the Proxy-Status details parameter that goes with
+	// ProxyError: the provider's cause for the refusal, in a few words.
+	ProxyDetails string
 
 	hasVersions bool          // the response had a galactic-contract-versions header
 	retryAfter  time.Duration // the 503's Retry-After delay, or zero
@@ -94,7 +102,14 @@ type StatusError struct {
 func (e *StatusError) RetryAfter() time.Duration { return e.retryAfter }
 
 func (e *StatusError) Error() string {
-	return fmt.Sprintf("masque: provider refused the %s request: %d %s", e.HTTP, e.Code, http.StatusText(e.Code))
+	msg := fmt.Sprintf("masque: provider refused the %s request: %d %s", e.HTTP, e.Code, http.StatusText(e.Code))
+	switch {
+	case e.ProxyError != "" && e.ProxyDetails != "":
+		msg += fmt.Sprintf(" (%s: %s)", e.ProxyError, e.ProxyDetails)
+	case e.ProxyError != "":
+		msg += fmt.Sprintf(" (%s)", e.ProxyError)
+	}
+	return msg
 }
 
 // Is reports whether target is [connect.ErrProviderStatus].
@@ -117,7 +132,54 @@ func newStatusError(h HTTP, code int, header http.Header) *StatusError {
 			}
 		}
 	}
+	e.ProxyError, e.ProxyDetails = parseProxyStatus(header.Values("Proxy-Status"))
 	return e
+}
+
+// parseProxyStatus returns the error type and details of a Proxy-Status
+// header (RFC 9209). The header lists one member per proxy, starting with
+// the one nearest the origin, so the first member with an error parameter
+// names the cause; proxies nearer the client that pass the response on
+// add none. It returns empty strings for a missing or malformed header.
+func parseProxyStatus(values []string) (errorType, details string) {
+	if len(values) == 0 {
+		return "", ""
+	}
+	list, err := httpsfv.UnmarshalList(values)
+	if err != nil {
+		return "", ""
+	}
+	for _, m := range list {
+		item, ok := m.(httpsfv.Item)
+		if !ok || item.Params == nil {
+			continue
+		}
+		v, ok := item.Params.Get("error")
+		if !ok {
+			continue
+		}
+		errorType = sfvString(v)
+		if errorType == "" {
+			continue
+		}
+		if v, ok := item.Params.Get("details"); ok {
+			details = sfvString(v)
+		}
+		return errorType, details
+	}
+	return "", ""
+}
+
+// sfvString returns a structured-field token or string as a string, and an
+// empty string for any other value.
+func sfvString(v any) string {
+	switch s := v.(type) {
+	case httpsfv.Token:
+		return string(s)
+	case string:
+		return s
+	}
+	return ""
 }
 
 // parseRetryAfter returns the delay a Retry-After value asks for, in

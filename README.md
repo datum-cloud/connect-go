@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/datum-cloud/connect-go/actions/workflows/ci.yaml/badge.svg)](https://github.com/datum-cloud/connect-go/actions/workflows/ci.yaml)
 [![Conformance](https://github.com/datum-cloud/connect-go/actions/workflows/conformance.yaml/badge.svg)](CONFORMANCE.md)
-[![Go](https://img.shields.io/badge/go-1.27.4%2B-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Go](https://img.shields.io/badge/go-1.27.5%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/status-pre--release-orange)](#known-limits)
 
@@ -35,7 +35,7 @@ Go records it as a pseudo-version that pins that commit.
 
 The SDK's release version and the SDK contract version it speaks are separate numbers. The release version is the module's Git tag, or a pseudo-version for an untagged commit, and tracks the Go API. The contract version is the wire behavior the client agrees on with a provider, sent as `Galactic-Contract-Version` and reported by `connect.ContractVersion`. This version of the SDK speaks contract 0.2.
 
-The module needs Go 1.27.4 or later. Its root package is named `connect`, so the import path ends in `connect-go` but code refers to `connect`:
+The module needs Go 1.27.5 or later. Its root package is named `connect`, so the import path ends in `connect-go` but code refers to `connect`:
 
 ```go
 import (

@@ -226,17 +226,24 @@ func TestRefusedMoveKeepsTheOldSession(t *testing.T) {
 	}
 }
 
-// TestRefusedCredentialOnTheNewSessionClosesBoth covers the other half of
-// SESSION-12: a new session whose credential is refused ends the tunnel, so
-// the client refetches the credential after the backoff.
-func TestRefusedCredentialOnTheNewSessionClosesBoth(t *testing.T) {
+// TestRefusedCredentialOnTheNewSessionKeepsTheOldSession covers the
+// credential half of SESSION-12 as connect-go#70 changes it: while the old
+// session is up, a new session whose credential is refused only fails the
+// move. TestMoveBackRefusedAfterHTTP2EndedEndsRun covers the old session
+// having ended first.
+func TestRefusedCredentialOnTheNewSessionKeepsTheOldSession(t *testing.T) {
 	m, done := startMove(t, time.Second, func(*moveSteps) func(HTTP) (Session, error) {
 		return returns(nil, &StatusError{HTTP: HTTPH3, Code: http.StatusForbidden})
 	})
-	if err := result(t, done); !errors.Is(err, connect.ErrCredentialRefused) {
-		t.Fatalf("Run = %v, want ErrCredentialRefused", err)
+	waitFor(t, "the move back", func() bool { return m.s.count() >= 3 })
+	stillRunning(t, done, 50*time.Millisecond)
+	if m.h2.closed() {
+		t.Error("a refused credential on the new session closed the old one")
 	}
-	waitFor(t, "the old session to close", m.h2.closed)
+	m.dev.send(packet("fd00:0:1::1", 4))
+	if got := m.h2.sent(t); got[40] != 4 {
+		t.Errorf("the old session got %v", got)
+	}
 }
 
 // TestSessionEndOutsideAMoveEndsTheRun covers the driver's half of

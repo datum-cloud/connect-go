@@ -632,7 +632,16 @@ func (r *reporter) Dropped() { r.c.dropped.Add(1) }
 
 func (r *reporter) Logger() *slog.Logger { return r.c.log }
 
-var _ core.Reporter = (*reporter)(nil)
+// Credential asks the credential source for the credential, for a driver
+// that dials again during the run.
+func (r *reporter) Credential(ctx context.Context) (Credential, error) {
+	return r.c.credential(ctx)
+}
+
+var (
+	_ core.Reporter          = (*reporter)(nil)
+	_ core.CredentialFetcher = (*reporter)(nil)
+)
 
 // end marks the run over; later Up calls are ignored.
 func (r *reporter) end() {
