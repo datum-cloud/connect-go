@@ -88,6 +88,7 @@ func newDriver(cfg Config) (*driver, error) {
 	if err != nil {
 		return nil, err
 	}
+	cfg.gateway = &gatewayBook{}
 	return &driver{cfg: cfg, dial: Dial, handoff: handoffGrace, h3Wait: max(cfg.H3Retry, 0)}, nil
 }
 
@@ -127,8 +128,10 @@ func (d *driver) Close() error {
 }
 
 // NetworkChanged forgets what the driver learned about the host's network:
-// that HTTP/3 failed, and how long to wait before moving back to it.
+// that HTTP/3 failed, how long to wait before moving back to it, and which
+// gateway address answered.
 func (d *driver) NetworkChanged() {
+	d.cfg.gateway.forget()
 	d.mu.Lock()
 	d.h3Next = time.Time{}
 	d.h3Wait = max(d.cfg.H3Retry, 0)
@@ -163,7 +166,10 @@ func (d *driver) NetworkChanged() {
 // With HTTPAuto, a reconnect inside the current backoff window goes
 // straight to HTTP/2 instead of waiting for HTTP/3 to fail again, and
 // relies on the move back to return to HTTP/3. An HTTP/3 session that
-// comes up starts the backoff over.
+// comes up starts the backoff over. A 503 with a Retry-After doesn't count
+// as an HTTP/3 failure: the provider is still releasing the connector's
+// previous session, and the Client's next attempt, after the delay, tries
+// HTTP/3 first again.
 //
 // Run reads dev through the driver's device reader, which it keeps for the
 // next Run when dev is the same device. Devices are compared with ==, so
@@ -218,8 +224,10 @@ func countDrops(s Session, r connect.Reporter) {
 
 // connect opens a session on the first HTTP version that admits it. fallback
 // is true when HTTP/3 was tried, or skipped while it backs off, and HTTP/2
-// used instead.
+// used instead. Both versions dial from one resolution of the gateway, and
+// HTTP/2 tries first the address HTTP/3 reached.
 func (d *driver) connect(ctx context.Context, cfg Config, token string, log *slog.Logger) (Session, bool, error) {
+	cfg.gateway.newCycle()
 	versions := []HTTP{HTTPH3, HTTPH2}
 	skipped := false
 	switch cfg.HTTP {
@@ -261,12 +269,23 @@ func (d *driver) connect(ctx context.Context, cfg Config, token string, log *slo
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		if h == HTTPH3 && cfg.HTTP == HTTPAuto {
+		if h == HTTPH3 && cfg.HTTP == HTTPAuto && !retryLater(err) {
 			d.h3Missed()
 		}
 		log.Info("HTTP version failed", "http", h, "err", err)
 	}
 	return nil, false, lastErr
+}
+
+// retryLater reports whether err is a 503 with a Retry-After, which the
+// provider sends while it still holds the connector's previous session. That
+// says nothing about the HTTP/3 path: HTTP/2 gets the same answer until the
+// delay passes, so the attempt after the delay should try HTTP/3 again
+// rather than skip it. HTTP/2 is still tried at once, in case the refusal
+// was about HTTP/3 after all.
+func retryLater(err error) bool {
+	se, ok := errors.AsType[*StatusError](err)
+	return ok && se.Code == http.StatusServiceUnavailable && se.RetryAfter() > 0
 }
 
 // h3Up starts the HTTP/3 retry backoff over: an HTTP/3 session is up.
@@ -465,6 +484,7 @@ func (d *driver) forward(ctx context.Context, cfg Config, first Session, reporte
 		case <-retryC:
 			retryC = nil
 			upgrading = true
+			cfg.gateway.newCycle()
 			wg.Go(func() {
 				s, err := d.dial(ctx, cfg, HTTPH3, token)
 				select {

@@ -6,10 +6,8 @@ package masque
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"fmt"
-	"net"
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/icmp"
@@ -44,12 +42,10 @@ func (c *h2Carrier) close() error { return c.stream.Close() }
 func dialH2(ctx context.Context, cfg Config, credential string) (Session, error) {
 	dialCtx, cancelDial := context.WithTimeout(ctx, cfg.DialTimeout)
 	defer cancelDial()
-	nc, err := (&tls.Dialer{NetDialer: &net.Dialer{}, Config: cfg.tlsConfig(http2.NextProtoTLS)}).
-		DialContext(dialCtx, "tcp", cfg.Endpoint)
+	tc, err := dialGatewayTLS(dialCtx, cfg, cfg.tlsConfig(http2.NextProtoTLS))
 	if err != nil {
 		return nil, fmt.Errorf("masque: TLS dial %s: %w", cfg.Endpoint, err)
 	}
-	tc := nc.(*tls.Conn)
 	if p := tc.ConnectionState().NegotiatedProtocol; p != http2.NextProtoTLS {
 		_ = tc.Close()
 		return nil, fmt.Errorf("masque: provider negotiated ALPN %q, want h2", p)

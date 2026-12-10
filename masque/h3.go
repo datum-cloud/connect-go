@@ -67,7 +67,7 @@ func h3QUICConfig() *quic.Config {
 func dialH3(ctx context.Context, cfg Config, credential string) (Session, error) {
 	dialCtx, cancelDial := context.WithTimeout(ctx, cfg.DialTimeout)
 	defer cancelDial()
-	qconn, err := quic.DialAddr(dialCtx, cfg.Endpoint, cfg.tlsConfig(http3.NextProtoH3), h3QUICConfig())
+	qconn, err := dialGatewayQUIC(dialCtx, cfg, cfg.tlsConfig(http3.NextProtoH3), h3QUICConfig())
 	if err != nil {
 		return nil, fmt.Errorf("masque: QUIC dial %s: %w", cfg.Endpoint, err)
 	}

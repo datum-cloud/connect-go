@@ -62,6 +62,17 @@ const InnerMTU = 1280
 // verification off.
 type Config struct {
 	// Endpoint is the host:port to dial. Empty means Authority on port 443.
+	//
+	// When the host is a name, a connect.Client dials HTTP/3 and HTTP/2 to
+	// the same address of it, so the provider sees one client address
+	// whichever version a session uses. The first address the resolver
+	// returns sets the preferred family, as for a plain TCP dial; the
+	// client keeps using the address that last completed a handshake,
+	// across reconnects, while the name still resolves to it, and tries the
+	// other addresses, alternating families, when it stops answering.
+	// [Dial] on its own remembers no address: each call looks the name up
+	// again, so separate calls for HTTP/3 and HTTP/2 can reach different
+	// addresses.
 	Endpoint string
 	// Authority is the :authority the provider expects, exactly as it is
 	// configured there. The provider compares it byte for byte, so a port
@@ -98,6 +109,12 @@ type Config struct {
 	// h3Readers is set only by tests, to wrap what an HTTP/3 session's
 	// readers read.
 	h3Readers *h3ReaderHook
+	// gateway remembers the gateway's addresses across a driver's
+	// sessions. Nil, as for Dial on its own, remembers nothing.
+	gateway *gatewayBook
+	// lookup resolves the endpoint's host; nil means the default resolver.
+	// Only tests set it.
+	lookup lookupFunc
 }
 
 // withClientID returns a copy of c that sends id as its galactic-client-id.
