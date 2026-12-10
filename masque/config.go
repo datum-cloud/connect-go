@@ -63,13 +63,16 @@ const InnerMTU = 1280
 type Config struct {
 	// Endpoint is the host:port to dial. Empty means Authority on port 443.
 	//
-	// When the host is a name, HTTP/3 and HTTP/2 dial the same address of
-	// it, so the provider sees one client address whichever version a
-	// session uses. The first address the resolver returns sets the
-	// preferred family, as for a plain TCP dial; a client keeps using the
-	// address that last completed a handshake, across reconnects, while the
-	// name still resolves to it, and tries the other addresses, alternating
-	// families, when it stops answering.
+	// When the host is a name, a connect.Client dials HTTP/3 and HTTP/2 to
+	// the same address of it, so the provider sees one client address
+	// whichever version a session uses. The first address the resolver
+	// returns sets the preferred family, as for a plain TCP dial; the
+	// client keeps using the address that last completed a handshake,
+	// across reconnects, while the name still resolves to it, and tries the
+	// other addresses, alternating families, when it stops answering.
+	// [Dial] on its own remembers no address: each call looks the name up
+	// again, so separate calls for HTTP/3 and HTTP/2 can reach different
+	// addresses.
 	Endpoint string
 	// Authority is the :authority the provider expects, exactly as it is
 	// configured there. The provider compares it byte for byte, so a port

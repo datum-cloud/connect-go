@@ -44,10 +44,12 @@ import (
 //   - The other addresses follow, alternating families, starting with the
 //     first address's family (RFC 8305). Each attempt has
 //     gatewayAttemptDelay to itself before the next one starts alongside it,
-//     or the next starts at once when it fails, so a black-holed family
-//     costs that delay rather than the whole dial timeout. The first
-//     handshake to finish wins and the rest are closed before any request
-//     is sent on them.
+//     or the next starts at once when it fails, so a black-holed address
+//     costs that delay rather than the whole dial timeout. The delay is per
+//     address, not per family: while the attempts hang, the Nth address
+//     starts about N-1 delays in, within the dial timeout, and at most
+//     gatewayMaxAttempts run at once. The first handshake to finish wins
+//     and the rest are closed before any request is sent on them.
 //
 // An endpoint that is an IP address is dialed as it is.
 
@@ -58,6 +60,10 @@ import (
 // which would move the client to another replica. A variable so tests can
 // shorten it.
 var gatewayAttemptDelay = time.Second
+
+// gatewayMaxAttempts is how many attempts may run at once. A further
+// address waits for one of them to fail.
+const gatewayMaxAttempts = 3
 
 // gatewayStaleUse is how long a driver keeps using its last resolution of
 // the gateway when a new lookup fails.
@@ -86,6 +92,10 @@ type gatewayBook struct {
 	fresh      bool // addrs serve the current attempt cycle, which took them at cycleAt
 	cycleAt    time.Time
 	last       netip.Addr // the address that last completed a handshake
+	// epoch counts forget calls. A lookup or a handshake that began before
+	// the latest one belongs to the old network, and the book drops what
+	// it learned.
+	epoch uint64
 }
 
 // newCycle starts a connection attempt cycle: its first dial resolves the
@@ -107,17 +117,31 @@ func (b *gatewayBook) forget() {
 	}
 	b.mu.Lock()
 	b.addrs, b.resolvedAt, b.fresh, b.last = nil, time.Time{}, false, netip.Addr{}
+	b.epoch++
 	b.mu.Unlock()
 }
 
-// connected records that a handshake with a completed.
-func (b *gatewayBook) connected(a netip.Addr) {
+// connected records that a handshake with a completed, for a dial whose
+// addresses resolve returned with epoch.
+func (b *gatewayBook) connected(a netip.Addr, epoch uint64) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
-	b.last = a
+	if b.epoch == epoch {
+		b.last = a
+	}
 	b.mu.Unlock()
+}
+
+// currentEpoch is the epoch to dial an IP address endpoint with.
+func (b *gatewayBook) currentEpoch() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.epoch
 }
 
 // remembered is the address that last completed a handshake, if any.
@@ -131,20 +155,22 @@ func (b *gatewayBook) remembered() netip.Addr {
 }
 
 // resolve returns host's addresses and the address to try first, from this
-// cycle's resolution if there is one and a new lookup otherwise.
-func (b *gatewayBook) resolve(ctx context.Context, host string, lookup lookupFunc) ([]netip.Addr, netip.Addr, error) {
+// cycle's resolution if there is one and a new lookup otherwise, and the
+// epoch to pass to connected.
+func (b *gatewayBook) resolve(ctx context.Context, host string, lookup lookupFunc) ([]netip.Addr, netip.Addr, uint64, error) {
 	if b == nil {
 		addrs, err := lookupGateway(ctx, host, lookup)
-		return addrs, netip.Addr{}, err
+		return addrs, netip.Addr{}, 0, err
 	}
 	b.mu.Lock()
 	if b.host != host {
 		b.host, b.addrs, b.resolvedAt, b.fresh, b.last = host, nil, time.Time{}, false, netip.Addr{}
 	}
+	epoch := b.epoch
 	if b.fresh && time.Since(b.cycleAt) < gatewayReuse {
 		addrs, last := b.addrs, b.last
 		b.mu.Unlock()
-		return addrs, last, nil
+		return addrs, last, epoch, nil
 	}
 	b.mu.Unlock()
 
@@ -152,14 +178,19 @@ func (b *gatewayBook) resolve(ctx context.Context, host string, lookup lookupFun
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.epoch != epoch {
+		// The network changed during the lookup, which may have used the
+		// old one. This dial uses the answer; the book keeps none of it.
+		return addrs, netip.Addr{}, epoch, err
+	}
 	if err != nil {
 		if len(b.addrs) > 0 && time.Since(b.resolvedAt) < gatewayStaleUse && ctx.Err() == nil {
 			// The resolver is down; the gateway probably hasn't moved. The
 			// rest of this cycle doesn't ask the resolver again.
 			b.fresh, b.cycleAt = true, time.Now()
-			return b.addrs, b.last, nil
+			return b.addrs, b.last, epoch, nil
 		}
-		return nil, netip.Addr{}, err
+		return nil, netip.Addr{}, epoch, err
 	}
 	now := time.Now()
 	b.addrs, b.resolvedAt, b.fresh, b.cycleAt = addrs, now, true, now
@@ -167,7 +198,7 @@ func (b *gatewayBook) resolve(ctx context.Context, host string, lookup lookupFun
 		// The gateway no longer has this address.
 		b.last = netip.Addr{}
 	}
-	return addrs, b.last, nil
+	return addrs, b.last, epoch, nil
 }
 
 // lookupGateway resolves host and normalizes the result: IPv4-mapped
@@ -223,31 +254,32 @@ func orderGateway(addrs []netip.Addr, first netip.Addr, port uint16) []netip.Add
 }
 
 // gatewayAddrs returns the addresses to dial for c.Endpoint, in the order to
-// try them. An IP address is the only one.
-func (c Config) gatewayAddrs(ctx context.Context) ([]netip.AddrPort, error) {
+// try them, and the book's epoch to record the winner with. An IP address
+// is the only one.
+func (c Config) gatewayAddrs(ctx context.Context) ([]netip.AddrPort, uint64, error) {
 	host, portText, err := net.SplitHostPort(c.Endpoint)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil {
-		return nil, fmt.Errorf("port %q: %w", portText, err)
+		return nil, 0, fmt.Errorf("port %q: %w", portText, err)
 	}
 	if a, err := netip.ParseAddr(host); err == nil {
-		return []netip.AddrPort{netip.AddrPortFrom(a.Unmap(), uint16(port))}, nil
+		return []netip.AddrPort{netip.AddrPortFrom(a.Unmap(), uint16(port))}, c.gateway.currentEpoch(), nil
 	}
-	addrs, first, err := c.gateway.resolve(ctx, host, c.lookup)
+	addrs, first, epoch, err := c.gateway.resolve(ctx, host, c.lookup)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return orderGateway(addrs, first, uint16(port)), nil
+	return orderGateway(addrs, first, uint16(port)), epoch, nil
 }
 
 // dialGatewayQUIC opens a QUIC connection to the gateway on a UDP socket of
 // the chosen address's family. ServerName, not the address, is what TLS
 // sends and verifies.
 func dialGatewayQUIC(ctx context.Context, cfg Config, tlsConf *tls.Config, qconf *quic.Config) (*quic.Conn, error) {
-	addrs, err := cfg.gatewayAddrs(ctx)
+	addrs, epoch, err := cfg.gatewayAddrs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -273,14 +305,14 @@ func dialGatewayQUIC(ctx context.Context, cfg Config, tlsConf *tls.Config, qconf
 	if err != nil {
 		return nil, err
 	}
-	cfg.gateway.connected(a.Addr())
+	cfg.gateway.connected(a.Addr(), epoch)
 	return qconn, nil
 }
 
 // dialGatewayTLS opens a TLS connection over TCP to the gateway. ServerName,
 // not the address, is what TLS sends and verifies.
 func dialGatewayTLS(ctx context.Context, cfg Config, tlsConf *tls.Config) (*tls.Conn, error) {
-	addrs, err := cfg.gatewayAddrs(ctx)
+	addrs, epoch, err := cfg.gatewayAddrs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -299,13 +331,13 @@ func dialGatewayTLS(ctx context.Context, cfg Config, tlsConf *tls.Config) (*tls.
 	if err != nil {
 		return nil, err
 	}
-	cfg.gateway.connected(a.Addr())
+	cfg.gateway.connected(a.Addr(), epoch)
 	return tc, nil
 }
 
 // raceGateway dials addrs in order, giving each attempt gatewayAttemptDelay
 // before the next starts alongside it, or starting the next at once when an
-// attempt fails. It returns the first connection established and the
+// attempt fails, with at most gatewayMaxAttempts running. It returns the first connection established and the
 // address it reached, and closes any other that is established later. With
 // one address, its error is the dial's own.
 func raceGateway[C any](ctx context.Context, addrs []netip.AddrPort, dial func(context.Context, netip.AddrPort) (C, error), discard func(C)) (C, netip.AddrPort, error) {
@@ -358,7 +390,7 @@ func raceGateway[C any](ctx context.Context, addrs []netip.AddrPort, dial func(c
 			drain()
 			return zero, netip.AddrPort{}, errors.Join(append(errs, context.Cause(ctx))...)
 		case <-timer.C:
-			if next < len(addrs) {
+			if next < len(addrs) && running < gatewayMaxAttempts {
 				start()
 				timer.Reset(gatewayAttemptDelay)
 			}

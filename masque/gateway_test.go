@@ -555,7 +555,7 @@ func TestGatewayIPLiteral(t *testing.T) {
 			t.Errorf("%s: looked up an IP address", ep)
 			return nil, errors.New("no lookup")
 		}
-		got, err := cfg.gatewayAddrs(t.Context())
+		got, _, err := cfg.gatewayAddrs(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -564,6 +564,98 @@ func TestGatewayIPLiteral(t *testing.T) {
 		if len(got) != 1 || got[0] != want {
 			t.Errorf("%s: addresses %v, want [%v]", ep, got, want)
 		}
+	}
+}
+
+// A lookup and a handshake that began before a network change leave
+// nothing in the book: what they learned may be the old network's.
+func TestGatewayForgetDropsInFlight(t *testing.T) {
+	a := netip.MustParseAddr("2001:db8::1")
+	b := &gatewayBook{}
+	entered, release := make(chan struct{}), make(chan struct{})
+	slow := func(context.Context, string) ([]netip.Addr, error) {
+		close(entered)
+		<-release
+		return []netip.Addr{a}, nil
+	}
+	done := make(chan uint64)
+	go func() {
+		addrs, _, epoch, err := b.resolve(t.Context(), gatewayName, slow)
+		if err != nil || !slices.Equal(addrs, []netip.Addr{a}) {
+			t.Errorf("resolve = %v, %v; want [%v]", addrs, err, a)
+		}
+		done <- epoch
+	}()
+	<-entered
+	b.forget()
+	close(release)
+	epoch := <-done
+	b.connected(a, epoch) // the handshake of the dial that used the lookup
+	b.mu.Lock()
+	addrs, fresh, last := b.addrs, b.fresh, b.last
+	b.mu.Unlock()
+	if addrs != nil || fresh || last.IsValid() {
+		t.Errorf("after forget the book holds addrs %v, fresh %v, last %v from the old network", addrs, fresh, last)
+	}
+
+	// A lookup and a handshake on the new network are remembered.
+	fast := func(context.Context, string) ([]netip.Addr, error) { return []netip.Addr{a}, nil }
+	if _, _, epoch, err := b.resolve(t.Context(), gatewayName, fast); err != nil {
+		t.Fatal(err)
+	} else {
+		b.connected(a, epoch)
+	}
+	if got := b.remembered(); got != a {
+		t.Errorf("remembered %v after a handshake on the new network, want %v", got, a)
+	}
+}
+
+// Attempts that hang start one delay apart, up to gatewayMaxAttempts at
+// once; the next address starts when one of them fails.
+func TestRaceGatewayCapsAttempts(t *testing.T) {
+	shortenAttemptDelay(t, time.Millisecond)
+	var addrs []netip.AddrPort
+	for i := range 6 {
+		addrs = append(addrs, netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), 443))
+	}
+	started := make(chan netip.AddrPort, len(addrs))
+	fail := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	var raceErr error
+	// The race reads gatewayAttemptDelay until it returns, so it ends
+	// before the delay is restored, even when the test fails early.
+	t.Cleanup(func() { cancel(); <-done })
+	go func() {
+		defer close(done)
+		_, _, raceErr = raceGateway(ctx, addrs, func(ctx context.Context, a netip.AddrPort) (string, error) {
+			started <- a
+			if a == addrs[0] {
+				<-fail
+				return "", errors.New("refused")
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, func(string) {})
+	}()
+	for i := range gatewayMaxAttempts {
+		if a := <-started; a != addrs[i] {
+			t.Fatalf("attempt %d dialed %v, want %v", i, a, addrs[i])
+		}
+	}
+	select {
+	case a := <-started:
+		t.Fatalf("%v started with %d attempts running", a, gatewayMaxAttempts)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(fail)
+	if a := <-started; a != addrs[gatewayMaxAttempts] {
+		t.Errorf("after a failure %v started, want %v", a, addrs[gatewayMaxAttempts])
+	}
+	cancel()
+	<-done
+	if raceErr == nil {
+		t.Error("race succeeded with every attempt failing")
 	}
 }
 
