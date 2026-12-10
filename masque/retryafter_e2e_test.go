@@ -62,11 +62,14 @@ func TestClientWaitsOutRetryAfter(t *testing.T) {
 	_, next := h.wait(t, 0, isState(connect.StateDown))
 	downAt := time.Now()
 	p.Refuse(0, nil)
-	// The refused HTTP/3 attempt backs HTTP/3 off, so the client may come
-	// back on HTTP/2 first.
-	h.wait(t, next, func(ev connect.Event) bool {
+	// A 503 with a Retry-After doesn't back HTTP/3 off, so the client comes
+	// back on HTTP/3, not on HTTP/2 with a move back to follow.
+	ev, _ := h.wait(t, next, func(ev connect.Event) bool {
 		return ev.State == connect.StateUp || ev.State == connect.StateFallback
 	})
+	if ev.State != connect.StateUp {
+		t.Errorf("came back as %v, want up on HTTP/3", ev.State)
+	}
 	if waited := time.Since(downAt); waited < 900*time.Millisecond {
 		t.Errorf("reconnected %v after the refusal, want about 1s", waited)
 	}

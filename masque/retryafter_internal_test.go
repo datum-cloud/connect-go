@@ -5,8 +5,10 @@
 package masque
 
 import (
+	"errors"
 	"math"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 )
@@ -50,5 +52,43 @@ func TestRetryAfterOnlyOn503(t *testing.T) {
 	}
 	if got := newStatusError(HTTPH2, http.StatusServiceUnavailable, h).RetryAfter(); got != 30*time.Second {
 		t.Errorf("RetryAfter for 503 = %v, want 30s", got)
+	}
+}
+
+// A 503 with a Retry-After on HTTP/3 still falls back to HTTP/2 in the same
+// attempt, but doesn't make the next attempt skip HTTP/3: the provider is
+// releasing the connector's previous session, which says nothing about the
+// HTTP/3 path. A 503 without one, as for a failed MTU probe, does.
+func TestRetryAfterDoesNotSkipHTTP3(t *testing.T) {
+	later := newStatusError(HTTPH3, http.StatusServiceUnavailable, http.Header{"Retry-After": {"5"}})
+	laterH2 := newStatusError(HTTPH2, http.StatusServiceUnavailable, http.Header{"Retry-After": {"5"}})
+	s := &script{steps: []func(HTTP) (Session, error){
+		returns(nil, later), returns(nil, laterH2), // both versions refused while the provider releases
+		returns(nil, later), returns(nil, laterH2), // the next attempt tries HTTP/3 first again
+	}}
+	d := newTestDriver(t, Config{}, s)
+	for range 2 {
+		_, _, err := d.connect(t.Context(), d.cfg, "t", nopReporter{}.Logger())
+		if se, ok := errors.AsType[*StatusError](err); !ok || se.RetryAfter() != 5*time.Second {
+			t.Fatalf("connect = %v, want the 503 with its Retry-After", err)
+		}
+		if wait := d.h3Backoff(); wait != 0 {
+			t.Errorf("HTTP/3 backs off for %v after a 503 with a Retry-After", wait)
+		}
+	}
+	if got := s.dialed(); !slices.Equal(got, []HTTP{HTTPH3, HTTPH2, HTTPH3, HTTPH2}) {
+		t.Errorf("dials %v, want HTTP/3 then HTTP/2 on each attempt", got)
+	}
+
+	mtu := newStatusError(HTTPH3, http.StatusServiceUnavailable, nil)
+	s = &script{steps: []func(HTTP) (Session, error){returns(nil, mtu), returns(newFakeSession(HTTPH2), nil)}}
+	d = newTestDriver(t, Config{}, s)
+	sess, fallback, err := d.connect(t.Context(), d.cfg, "t", nopReporter{}.Logger())
+	if err != nil || !fallback {
+		t.Fatalf("connect = %v, fallback %v; want HTTP/2", err, fallback)
+	}
+	sess.Close()
+	if d.h3Backoff() == 0 {
+		t.Error("a 503 without a Retry-After didn't back HTTP/3 off")
 	}
 }

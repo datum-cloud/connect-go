@@ -166,7 +166,10 @@ func (d *driver) NetworkChanged() {
 // With HTTPAuto, a reconnect inside the current backoff window goes
 // straight to HTTP/2 instead of waiting for HTTP/3 to fail again, and
 // relies on the move back to return to HTTP/3. An HTTP/3 session that
-// comes up starts the backoff over.
+// comes up starts the backoff over. A 503 with a Retry-After doesn't count
+// as an HTTP/3 failure: the provider is still releasing the connector's
+// previous session, and the Client's next attempt, after the delay, tries
+// HTTP/3 first again.
 //
 // Run reads dev through the driver's device reader, which it keeps for the
 // next Run when dev is the same device. Devices are compared with ==, so
@@ -266,12 +269,23 @@ func (d *driver) connect(ctx context.Context, cfg Config, token string, log *slo
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		if h == HTTPH3 && cfg.HTTP == HTTPAuto {
+		if h == HTTPH3 && cfg.HTTP == HTTPAuto && !retryLater(err) {
 			d.h3Missed()
 		}
 		log.Info("HTTP version failed", "http", h, "err", err)
 	}
 	return nil, false, lastErr
+}
+
+// retryLater reports whether err is a 503 with a Retry-After, which the
+// provider sends while it still holds the connector's previous session. That
+// says nothing about the HTTP/3 path: HTTP/2 gets the same answer until the
+// delay passes, so the attempt after the delay should try HTTP/3 again
+// rather than skip it. HTTP/2 is still tried at once, in case the refusal
+// was about HTTP/3 after all.
+func retryLater(err error) bool {
+	se, ok := errors.AsType[*StatusError](err)
+	return ok && se.Code == http.StatusServiceUnavailable && se.RetryAfter() > 0
 }
 
 // h3Up starts the HTTP/3 retry backoff over: an HTTP/3 session is up.
