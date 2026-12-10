@@ -16,8 +16,8 @@ import (
 // ExampleApplyWithPolicy applies each network the client reports to the
 // TUN interface. It is idempotent and removes what an earlier network left
 // behind, so it is safe to call on every Up and Fallback event. On a
-// platform it doesn't support, apply the network another way, such as
-// through NetworkExtension on macOS.
+// platform it doesn't support, such as Windows, or inside a macOS
+// NetworkExtension, apply the network another way.
 func ExampleApplyWithPolicy() {
 	var client *connect.Client // from connect.New
 	const ifname = "masque0"   // from the device's Name method

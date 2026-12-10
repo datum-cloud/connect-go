@@ -173,7 +173,7 @@ What the client gives you:
 | [`connect-go/credential`](credential/credential.go) | Bearer token sources: `Static`, `File` (reread on every attempt), `Env` and `Func` |
 | [`connect-go/tun`](tun/tun.go) | Opens a `Device` on a TUN interface (`Create`), or on a descriptor that an OS VPN framework hands over (`FromFD`) |
 | [`connect-go/packetio`](packetio/packetio.go) | A `Device` without an interface: the application hands packets in with `SendPacket` and takes them out with `ReceivePacket`, as a mobile VPN extension with a packet flow needs |
-| [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
+| [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux TUN or macOS utun interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
 | [`connect-go/masque/masquetest`](masque/masquetest/provider.go) | An in-process MASQUE provider for your tests. It speaks real CONNECT-IP over HTTP/3 and HTTP/2 on localhost, and can refuse HTTP/3, rotate its token, end sessions with a `SESSION_END` reason, change the network mid-session, support other contract versions and record the requests it gets |
 
 ## How a MASQUE connection works
@@ -189,7 +189,7 @@ The client always uses TLS 1.3 or later and verifies the provider's certificate,
 
 ## Known limits
 
-- **Platforms.** Every package builds on Linux, macOS and Windows. Only Linux is fully supported: `netconfig.Apply` returns `errors.ErrUnsupported` on other platforms, and so does `tun.FromFD` on Windows. Network configuration on macOS (utun, NetworkExtension) and a userspace network stack for embedding come later.
+- **Platforms.** Every package builds on Linux, macOS and Windows. Linux and macOS are supported: `netconfig` configures a Linux TUN interface or a macOS utun interface, and returns `errors.ErrUnsupported` on other platforms, as `tun.FromFD` does on Windows. An app inside a macOS NetworkExtension applies the network through the extension instead. A userspace network stack for embedding comes later.
 - **Configured by hand.** There is no connection profile from Datum's API yet. You set the endpoint, VPC and credential in `masque.Config` and the credential source.
 - **IPv6 only, one VPC, no DNS.** The provider carries IPv6 only, so IPv4-only workloads are unreachable. A client joins one VPC. Dial workloads by address.
 - **Moving back to HTTP/3 opens a new session.** The provider ends the HTTP/2 session as it admits the HTTP/3 one, so packets in flight during the swap can be lost. If the provider admits HTTP/3 and then refuses it with a 503 because its MTU probe failed, the tunnel reconnects.

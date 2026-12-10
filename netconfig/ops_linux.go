@@ -6,7 +6,6 @@ package netconfig
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 
@@ -91,31 +90,6 @@ func (kernelOps) routeDel(route *netlink.Route) error { return netlink.RouteDel(
 
 func ipv6DisablePath(ifname string) string {
 	return filepath.Join("/proc/sys/net/ipv6/conf", ifname, "disable_ipv6")
-}
-
-// undoLog records how to reverse each change Apply has made, so a failed
-// Apply can leave the interface as it found it.
-type undoLog []undoStep
-
-type undoStep struct {
-	what string // the change undo reverses, such as "add route 2001:db8::/32"
-	undo func() error
-}
-
-func (l *undoLog) add(what string, undo func() error) {
-	*l = append(*l, undoStep{what, undo})
-}
-
-// rollback runs every undo step in reverse order, continuing past steps
-// that fail, and returns cause joined with the errors of those that failed.
-func (l undoLog) rollback(cause error) error {
-	errs := []error{cause}
-	for i := len(l) - 1; i >= 0; i-- {
-		if err := l[i].undo(); err != nil {
-			errs = append(errs, fmt.Errorf("netconfig: undo %s: %w", l[i].what, err))
-		}
-	}
-	return errors.Join(errs...)
 }
 
 // restoreRoute adds route back. A route that is already there counts as
