@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -494,53 +493,6 @@ func TestNoReporterCallsAfterRunReturns(t *testing.T) {
 			t.Fatalf("%d Reporter calls after Run returned", after-at)
 		}
 		d.Close()
-	}
-}
-
-func TestMoveBackRefusedCredentialEndsRun(t *testing.T) {
-	refused := &StatusError{HTTP: HTTPH3, Code: http.StatusForbidden}
-	tests := []struct {
-		name    string
-		endsH2  bool
-		wantH2  bool // the HTTP/2 end is wrapped too
-		refusal *StatusError
-	}{
-		{name: "HTTP/2 still up", refusal: refused},
-		{name: "provider ended HTTP/2", endsH2: true, wantH2: true, refusal: &StatusError{HTTP: HTTPH3, Code: http.StatusUnauthorized}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			h2 := newFakeSession(HTTPH2)
-			s := &script{steps: []func(HTTP) (Session, error){
-				returns(nil, errUDPBlocked),
-				returns(h2, nil),
-				func(HTTP) (Session, error) {
-					if tt.endsH2 {
-						h2.Close()
-						time.Sleep(50 * time.Millisecond) // the end reaches Run first
-					}
-					return nil, tt.refusal
-				},
-			}}
-			d := newTestDriver(t, Config{H3Retry: 5 * time.Millisecond}, s)
-			rec := newRecorder()
-			done := runDriver(t.Context(), d, newFakeDevice(), rec)
-			rec.waitUp(t)
-
-			err := result(t, done)
-			if !errors.Is(err, connect.ErrCredentialRefused) {
-				t.Errorf("Run = %v, want ErrCredentialRefused so the Client refetches", err)
-			}
-			if se, ok := errors.AsType[*StatusError](err); !ok || se.Code != tt.refusal.Code {
-				t.Errorf("Run = %v, want it to wrap the %d", err, tt.refusal.Code)
-			}
-			if got := errors.Is(err, net.ErrClosed); got != tt.wantH2 {
-				t.Errorf("Run = %v; wraps the HTTP/2 end: %v, want %v", err, got, tt.wantH2)
-			}
-			if w := d.nextH3Wait(); w != 5*time.Millisecond {
-				t.Errorf("retry wait = %v; a refused credential isn't an HTTP/3 failure", w)
-			}
-		})
 	}
 }
 

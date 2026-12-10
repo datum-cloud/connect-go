@@ -155,8 +155,16 @@ func (d *driver) NetworkChanged() {
 // HTTP/3 then fails, as it does when the path can't carry the MTU probe, Run
 // returns and the Client reconnects. If the HTTP/2 session ends and the
 // HTTP/3 session doesn't follow within a few seconds, Run gives up the
-// attempt and returns. A 401 or 403 on the move back also ends Run with an
-// error wrapping connect.ErrCredentialRefused.
+// attempt and returns.
+//
+// Each move back asks r for a fresh credential when r implements
+// connect.CredentialFetcher, as the Client's does, and otherwise uses cred.
+// A move back that fails while the HTTP/2 session still works leaves that
+// session running: a 401 or 403, or a credential r couldn't supply, backs
+// off as an HTTP/3 failure does, and a 503 with a Retry-After schedules the
+// next attempt after that delay without lengthening the backoff. Only once
+// the HTTP/2 session has ended too does a 401 or 403 end Run with an error
+// wrapping connect.ErrCredentialRefused.
 //
 // When the provider ends a session with a SESSION_END capsule, Run returns a
 // *connect.SessionEndedError with its reason, except where a move treats an
@@ -212,7 +220,40 @@ func (d *driver) Run(ctx context.Context, dev connect.Device, cred connect.Crede
 	reported := sess.Network() // the one snapshot the caller is told; forward compares later updates with it
 	r.Up(reported, path)
 	moveBack := fallback && cfg.HTTP == HTTPAuto && cfg.H3Retry > 0
-	return d.forward(ctx, cfg, sess, reported, path, pump, string(token), moveBack, r)
+	return d.forward(ctx, cfg, sess, reported, path, pump, moveBackToken(r, token), moveBack, r)
+}
+
+// credentialFetchError is a failure to get a credential for a move back to
+// HTTP/3. Its text can hold the credential source's diagnostic, so the
+// driver doesn't log it.
+type credentialFetchError struct{ err error }
+
+func (e *credentialFetchError) Error() string {
+	return "masque: getting a credential to move back to HTTP/3: " + e.err.Error()
+}
+
+func (e *credentialFetchError) Unwrap() error { return e.err }
+
+// moveBackToken returns the function that gives the bearer token for each
+// move back to HTTP/3. It asks r for a fresh credential when r is a
+// connect.CredentialFetcher, so a short-lived credential that expired since
+// Run began isn't sent, and otherwise returns first.
+func moveBackToken(r connect.Reporter, first connect.BearerToken) func(context.Context) (string, error) {
+	f, ok := r.(connect.CredentialFetcher)
+	if !ok {
+		return func(context.Context) (string, error) { return string(first), nil }
+	}
+	return func(ctx context.Context) (string, error) {
+		cred, err := f.Credential(ctx)
+		if err != nil {
+			return "", &credentialFetchError{err: err}
+		}
+		token, ok := cred.(connect.BearerToken)
+		if !ok || token == "" {
+			return "", &credentialFetchError{err: fmt.Errorf("need a non-empty connect.BearerToken credential, got %T", cred)}
+		}
+		return string(token), nil
+	}
 }
 
 // countDrops has s count the received packets it drops through r.
@@ -376,7 +417,7 @@ func endsRun(err error) bool {
 //
 // Each time the current session's network changes, forward reports Up again
 // with the session's network and path, so the caller can apply it.
-func (d *driver) forward(ctx context.Context, cfg Config, first Session, reported connect.Network, path connect.Path, pump *devicePump, token string, moveBack bool, r connect.Reporter) error {
+func (d *driver) forward(ctx context.Context, cfg Config, first Session, reported connect.Network, path connect.Path, pump *devicePump, token func(context.Context) (string, error), moveBack bool, r connect.Reporter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var cur atomic.Pointer[active]
 	cur.Store(&active{sess: first})
@@ -486,7 +527,13 @@ func (d *driver) forward(ctx context.Context, cfg Config, first Session, reporte
 			upgrading = true
 			cfg.gateway.newCycle()
 			wg.Go(func() {
-				s, err := d.dial(ctx, cfg, HTTPH3, token)
+				// Each attempt gets the credential afresh: the one Run
+				// started with may have expired since.
+				var s Session
+				tok, err := token(ctx)
+				if err == nil {
+					s, err = d.dial(ctx, cfg, HTTPH3, tok)
+				}
 				select {
 				case upgrades <- upgrade{sess: s, err: err}:
 				case <-ctx.Done():
@@ -508,20 +555,44 @@ func (d *driver) forward(ctx context.Context, cfg Config, first Session, reporte
 					// move completed: as on the old session, the run ends.
 					return u.err
 				}
-				if credentialRefused(u.err) {
-					// Not a path problem: the Client must refetch the
-					// credential, which a reconnect does.
-					if pending != nil {
+				refused := credentialRefused(u.err)
+				_, noCred := errors.AsType[*credentialFetchError](u.err)
+				later := retryLater(u.err)
+				if pending != nil {
+					// The HTTP/2 session is gone too, so the run ends.
+					if refused {
+						// The Client must refetch the credential, which a
+						// reconnect does.
 						return fmt.Errorf("%w: moving back to HTTP/3: %w (the HTTP/2 session also ended: %w)", connect.ErrCredentialRefused, u.err, pending)
 					}
-					return fmt.Errorf("%w: moving back to HTTP/3: %w", connect.ErrCredentialRefused, u.err)
-				}
-				wait := d.h3Failed()
-				if pending != nil {
+					if !noCred && !later {
+						d.h3Failed()
+					}
 					return fmt.Errorf("masque: moving back to HTTP/3 failed after the provider ended the HTTP/2 session: %w (HTTP/3: %w)", pending, u.err)
 				}
+				// The HTTP/2 session still works: keep it and try again
+				// later.
 				missed, missedAt = u.err, time.Now()
-				log.Info("HTTP/3 still unavailable; staying on HTTP/2", "err", u.err, "retry_in", wait)
+				var wait time.Duration
+				switch {
+				case later:
+					// The provider is still releasing a session; that says
+					// nothing about the HTTP/3 path, so the backoff stays.
+					se, _ := errors.AsType[*StatusError](u.err) // retryLater found it
+					wait = min(se.RetryAfter(), max(maxH3Retry, cfg.H3Retry))
+					log.Info("HTTP/3 refused until later; staying on HTTP/2", "err", u.err, "retry_in", wait)
+				case noCred:
+					// The credential source's error can hold credential
+					// material, so it isn't logged.
+					wait = d.h3Failed()
+					log.Warn("no credential to move back to HTTP/3; staying on HTTP/2", "retry_in", wait)
+				case refused:
+					wait = d.h3Failed()
+					log.Warn("provider refused the credential for HTTP/3; staying on HTTP/2", "err", u.err, "retry_in", wait)
+				default:
+					wait = d.h3Failed()
+					log.Info("HTTP/3 still unavailable; staying on HTTP/2", "err", u.err, "retry_in", wait)
+				}
 				retry.Reset(wait)
 				retryC = retry.C
 				continue

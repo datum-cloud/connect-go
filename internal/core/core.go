@@ -137,6 +137,16 @@ type Reporter interface {
 	Logger() *slog.Logger
 }
 
+// CredentialFetcher is implemented by a Reporter that can supply a fresh
+// credential during Run. A driver that dials again while a tunnel is up,
+// such as to move back to a preferred path, asks it for the credential each
+// time, so a short-lived credential that expired since Run began is not
+// sent. The client's Reporter asks its CredentialSource. A driver whose
+// Reporter doesn't implement it uses the credential Run was given.
+type CredentialFetcher interface {
+	Credential(ctx context.Context) (Credential, error)
+}
+
 // Path is how a tunnel reached the provider.
 type Path struct {
 	// Transport names it: "h3" or "h2".
