@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -64,6 +65,17 @@ func TestApplyRefuses(t *testing.T) {
 	} {
 		if err := netconfig.Apply(loopback, nw); err == nil {
 			t.Errorf("%s: Apply succeeded", name)
+		}
+	}
+	for _, mtu := range []int{-1, 1279, 65536} {
+		nw := first
+		nw.MTU = mtu
+		if err := netconfig.ApplyWithPolicy("no-such-tun", nw, policy); err == nil || !strings.Contains(err.Error(), "MTU") {
+			t.Errorf("Apply with MTU %d: error = %v, want an MTU error", mtu, err)
+		}
+		nw.Routes = nil
+		if err := netconfig.Apply("no-such-tun", nw); err == nil || !strings.Contains(err.Error(), "MTU") {
+			t.Errorf("Apply with MTU %d and no routes: error = %v, want an MTU error", mtu, err)
 		}
 	}
 	if err := netconfig.Apply(loopback, first); err == nil {

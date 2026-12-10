@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -72,7 +73,13 @@ func apply(ifname string, nw connect.Network) (err error) {
 	if err != nil {
 		return fmt.Errorf("netconfig: list routes: %w", err)
 	}
-	present, stale, err := planRoutes(routes, l.index, nw.Routes)
+	// The kernel routes the assigned address to itself as soon as the
+	// address is added, so a route to the address alone is not installed:
+	// adding it would fail, and the kernel's route would then look like a
+	// conflict on the next Apply.
+	want := netip.PrefixFrom(nw.Address, 128)
+	wantRoutes := slices.DeleteFunc(slices.Clone(nw.Routes), func(p netip.Prefix) bool { return p.Masked() == want })
+	present, stale, err := planRoutes(routes, l.index, wantRoutes)
 	if err != nil {
 		return err
 	}
@@ -95,7 +102,6 @@ func apply(ifname string, nw connect.Network) (err error) {
 		undo.add(fmt.Sprintf("set MTU %d", nw.MTU), func() error { return ops.setMTU(l.name, oldMTU) })
 	}
 
-	want := netip.PrefixFrom(nw.Address, 128)
 	i := slices.IndexFunc(addrs, func(p netip.Prefix) bool { return p.Addr() == nw.Address })
 	switch {
 	case i >= 0 && addrs[i].Bits() == want.Bits():
@@ -218,20 +224,16 @@ func resolveLink(ifname string) (link, error) {
 	return l, nil
 }
 
-// validInterfaceName accepts a macOS interface name: lowercase letters
-// followed by a unit number, such as utun4, shorter than IFNAMSIZ.
+// validInterfaceName accepts a utun interface name: "utun" followed by a
+// unit number, such as utun4, shorter than IFNAMSIZ. Apply sets the MTU of
+// the interface it names and removes its other global addresses, so it
+// refuses an Ethernet, bridge or loopback interface by name.
 func validInterfaceName(name string) bool {
-	if len(name) == 0 || len(name) >= unix.IFNAMSIZ {
+	unit, ok := strings.CutPrefix(name, "utun")
+	if !ok || unit == "" || len(name) >= unix.IFNAMSIZ {
 		return false
 	}
-	i := 0
-	for i < len(name) && name[i] >= 'a' && name[i] <= 'z' {
-		i++
-	}
-	if i == 0 || i == len(name) {
-		return false
-	}
-	for _, c := range name[i:] {
+	for _, c := range unit {
 		if c < '0' || c > '9' {
 			return false
 		}
@@ -244,7 +246,9 @@ func validInterfaceName(name string) bool {
 // package's route to it is already installed on the interface. stale are
 // this package's routes on the interface that the network no longer wants.
 // A wanted prefix that has an unscoped route of any other owner is an
-// error: this package never replaces another route manager's route.
+// error: this package never replaces another route manager's route. A
+// host route the kernel cloned from another route is no owner's; the
+// kernel replaces it when this package adds its route.
 func planRoutes(routes []routeEntry, index int, want []netip.Prefix) (map[netip.Prefix]bool, []routeEntry, error) {
 	present := make(map[netip.Prefix]bool, len(want))
 	for _, p := range want {
@@ -252,7 +256,7 @@ func planRoutes(routes []routeEntry, index int, want []netip.Prefix) (map[netip.
 	}
 	var stale []routeEntry
 	for _, r := range routes {
-		if !r.prefix.IsValid() || r.scoped() {
+		if !r.prefix.IsValid() || r.scoped() || r.flags&unix.RTF_WASCLONED != 0 {
 			continue
 		}
 		owned := ownedRoute(r, index)

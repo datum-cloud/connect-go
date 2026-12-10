@@ -23,6 +23,9 @@ func Apply(ifname string, nw connect.Network) error {
 	if err := validateAddress(nw.Address); err != nil {
 		return err
 	}
+	if err := validateMTU(nw.MTU); err != nil {
+		return err
+	}
 	if len(nw.Routes) != 0 {
 		return errors.New("netconfig: use ApplyWithPolicy to authorize routes")
 	}
@@ -49,6 +52,9 @@ func ApplyWithPolicy(ifname string, nw connect.Network, policy RoutePolicy) erro
 	if err := validateAddress(nw.Address); err != nil {
 		return err
 	}
+	if err := validateMTU(nw.MTU); err != nil {
+		return err
+	}
 	if err := validateAllowedAssignment(nw.Address, nw.Prefix, policy.AllowedAddressPrefixes); err != nil {
 		return err
 	}
@@ -58,9 +64,11 @@ func ApplyWithPolicy(ifname string, nw connect.Network, policy RoutePolicy) erro
 	return apply(ifname, nw)
 }
 
-// Clear removes routes managed by this package on the dedicated tunnel
-// interface and the address of the last successfully applied network. It
-// succeeds if the configuration or interface has already been removed.
+// Clear removes every route this package owns on the dedicated tunnel
+// interface, whichever network installed it and not only nw's routes, and
+// nw's address, which should be that of the last successfully applied
+// network. It succeeds if the configuration or interface has already been
+// removed.
 func Clear(ifname string, nw connect.Network) error {
 	if err := validateAddress(nw.Address); err != nil {
 		return err
@@ -74,6 +82,22 @@ func validateAddress(addr netip.Addr) error {
 	}
 	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || !addr.IsGlobalUnicast() {
 		return fmt.Errorf("netconfig: address %s must be an unscoped IPv6 global unicast address", addr)
+	}
+	return nil
+}
+
+// The MTUs Apply sets. IPv6 needs at least 1280 bytes, and 65535 is the
+// largest packet without a jumbogram.
+const (
+	minMTU = 1280
+	maxMTU = 65535
+)
+
+// validateMTU accepts an MTU of 0, which leaves the interface's MTU as it
+// is, or one from minMTU to maxMTU.
+func validateMTU(mtu int) error {
+	if mtu != 0 && (mtu < minMTU || mtu > maxMTU) {
+		return fmt.Errorf("netconfig: MTU %d is outside %d to %d", mtu, minMTU, maxMTU)
 	}
 	return nil
 }

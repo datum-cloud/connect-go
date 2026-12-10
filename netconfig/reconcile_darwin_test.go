@@ -21,8 +21,9 @@ import (
 
 // fakeKernel is a kernel with interfaces and one routing table, which
 // behaves as macOS does where Apply and Clear rely on it: an address keeps
-// its prefix length, adding a route that exists fails with EEXIST, and
-// deleting what is not there fails with ESRCH or EADDRNOTAVAIL.
+// its prefix length and comes with a local route to itself out of lo0,
+// adding a route that exists fails with EEXIST unless the kernel cloned
+// it, and deleting what is not there fails with ESRCH or EADDRNOTAVAIL.
 type fakeKernel struct {
 	links map[string]*fakeLink
 	table []routeEntry
@@ -145,7 +146,19 @@ func (k *fakeKernel) addAddr(name string, p netip.Prefix) error {
 		return nil
 	}
 	l.addrs = append(l.addrs, p)
+	k.table = append(k.table, localRoute(p.Addr()))
 	return nil
+}
+
+// localRoute is the route macOS adds to an address of an interface, which
+// delivers the address's packets through lo0.
+func localRoute(a netip.Addr) routeEntry {
+	return routeEntry{
+		prefix:      netip.PrefixFrom(a, 128),
+		index:       1,
+		flags:       unix.RTF_UP | unix.RTF_HOST | unix.RTF_LLINFO | unix.RTF_LOCAL,
+		linkGateway: true,
+	}
 }
 
 func (k *fakeKernel) delAddr(name string, a netip.Addr) error {
@@ -158,6 +171,7 @@ func (k *fakeKernel) delAddr(name string, a netip.Addr) error {
 		return unix.EADDRNOTAVAIL
 	}
 	l.addrs = slices.Delete(l.addrs, i, i+1)
+	k.table = slices.DeleteFunc(k.table, func(r routeEntry) bool { return r == localRoute(a) })
 	return nil
 }
 
@@ -165,6 +179,10 @@ func (k *fakeKernel) addRoute(name string, index int, p netip.Prefix) error {
 	if err := k.change("add route %s %s", name, p); err != nil {
 		return err
 	}
+	// The kernel replaces a route it cloned rather than refuse the add.
+	k.table = slices.DeleteFunc(k.table, func(r routeEntry) bool {
+		return r.prefix == p && !r.scoped() && r.flags&unix.RTF_WASCLONED != 0
+	})
 	if slices.ContainsFunc(k.table, func(r routeEntry) bool { return r.prefix == p && !r.scoped() }) {
 		return unix.EEXIST
 	}
@@ -347,9 +365,17 @@ func TestApplyFakeRefuses(t *testing.T) {
 	if err := Apply("utun1000", testFirst); err == nil {
 		t.Error("Apply succeeded with routes and no route policy")
 	}
-	for _, name := range []string{"utun1001", "../utun1", "utun", "UTUN1", "utun1000000000000"} {
+	// en0 exists, but is not a utun interface.
+	for _, name := range []string{"utun1001", "../utun1", "utun", "UTUN1", "utun1000000000000", "en0"} {
 		if err := ApplyWithPolicy(name, testFirst, testPolicy); err == nil {
 			t.Errorf("Apply to %q succeeded", name)
+		}
+	}
+	for name, mtu := range map[string]int{"MTU below 1280": 1279, "MTU above 65535": 65536, "negative MTU": -1} {
+		nw := testFirst
+		nw.MTU = mtu
+		if err := ApplyWithPolicy("utun1000", nw, testPolicy); err == nil {
+			t.Errorf("%s: Apply succeeded", name)
 		}
 	}
 	if len(k.calls) != 0 {
@@ -401,6 +427,29 @@ func TestApplyFakeRollsBack(t *testing.T) {
 	}
 }
 
+// TestApplyFakeOwnAddressRoute applies a network whose routes include its
+// own address and a cloned route's destination, twice. The kernel's route
+// to the address and the clone are neither conflicts nor routes to add.
+func TestApplyFakeOwnAddressRoute(t *testing.T) {
+	k := newFakeKernel()
+	peer := netip.MustParsePrefix("fd20:0:99::5/128")
+	k.table = []routeEntry{{prefix: peer, index: 20, flags: routeFlags | unix.RTF_HOST | unix.RTF_WASCLONED, linkGateway: true}}
+	useFake(t, k)
+	nw := testFirst
+	nw.Routes = append(slices.Clone(testFirst.Routes), netip.PrefixFrom(nw.Address, 128), peer)
+	for i := range 2 {
+		if err := ApplyWithPolicy("utun1000", nw, testPolicy); err != nil {
+			t.Fatalf("Apply (%d): %v", i+1, err)
+		}
+	}
+	applied := nw
+	applied.Routes = append(slices.Clone(testFirst.Routes), peer)
+	checkFake(t, k, applied)
+	if !slices.Contains(k.table, localRoute(nw.Address)) {
+		t.Errorf("Apply removed the kernel's route to the address: %v", k.table)
+	}
+}
+
 func TestApplyFakeReplacesPrefixLength(t *testing.T) {
 	k := newFakeKernel()
 	// An earlier configuration left the address with a /64.
@@ -445,6 +494,8 @@ func TestPlanRoutes(t *testing.T) {
 		{prefix: netip.MustParsePrefix("fd20:0:3::/64"), index: index, flags: routeFlags | unix.RTF_GATEWAY},
 		{prefix: netip.MustParsePrefix("fd20:0:4::1/128"), index: index, flags: routeFlags | unix.RTF_WASCLONED, linkGateway: true},
 		{prefix: netip.MustParsePrefix("fd20:0:42::/64"), index: 4, flags: unix.RTF_UP | unix.RTF_IFSCOPE},
+		// The kernel's route to another interface's address.
+		localRoute(netip.MustParseAddr("fd20:0:5::1")),
 	}
 	want := []netip.Prefix{netip.MustParsePrefix("fd00:0:1::/48"), netip.MustParsePrefix("fd20:0:42::/64")}
 	present, stale, err := planRoutes(routes, index, want)
@@ -457,10 +508,15 @@ func TestPlanRoutes(t *testing.T) {
 	if !slices.Equal(stale, []routeEntry{owned("fd20:0:99::/64")}) {
 		t.Errorf("stale = %v", stale)
 	}
-	for _, r := range routes[2:6] {
+	for _, r := range append(slices.Clone(routes[2:5]), routes[7]) {
 		if _, _, err := planRoutes(routes, index, []netip.Prefix{r.prefix}); err == nil {
 			t.Errorf("planRoutes allowed replacing %+v", r)
 		}
+	}
+	// The kernel replaces a route it cloned, so a clone is no conflict.
+	clone := routes[5].prefix
+	if present, _, err := planRoutes(routes, index, []netip.Prefix{clone}); err != nil || !maps.Equal(present, map[netip.Prefix]bool{clone: false}) {
+		t.Errorf("planRoutes to a cloned route's destination = %v, %v; want it to add the route", present, err)
 	}
 	dup := append(slices.Clone(routes), owned("fd00:0:1::/48"))
 	if _, _, err := planRoutes(dup, index, want); err == nil {
@@ -483,12 +539,17 @@ func TestStaleAddrs(t *testing.T) {
 }
 
 func TestValidInterfaceName(t *testing.T) {
-	for _, name := range []string{"utun0", "utun1000", "en0", "bridge100"} {
+	for _, name := range []string{"utun0", "utun4", "utun1000", "utun12345678901"} {
 		if !validInterfaceName(name) {
 			t.Errorf("validInterfaceName rejected %q", name)
 		}
 	}
-	for _, name := range []string{"", "utun", "0", "utun-1", "utun1a", "UTUN1", "utun/1", "utun 1", "utun10000000000000", "utun1\x00"} {
+	// Only utun interfaces: Apply would set the MTU of any other interface
+	// and remove its global addresses.
+	for _, name := range []string{
+		"", "utun", "0", "en0", "bridge100", "lo0", "utun01x", "utun-1", "utun1a", "UTUN1",
+		"utun/1", "utun 1", "utun123456789012", "utun10000000000000", "utun1\x00", "xutun1",
+	} {
 		if validInterfaceName(name) {
 			t.Errorf("validInterfaceName accepted %q", name)
 		}

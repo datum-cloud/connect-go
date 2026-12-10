@@ -71,3 +71,14 @@ func TestValidateRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMTU(t *testing.T) {
+	for mtu, allow := range map[int]bool{
+		0: true, 1280: true, 1500: true, 65535: true,
+		-1: false, 1: false, 1279: false, 65536: false, 1<<31 - 1: false,
+	} {
+		if err := validateMTU(mtu); (err == nil) != allow {
+			t.Errorf("validateMTU(%d) error = %v, want allowed = %v", mtu, err, allow)
+		}
+	}
+}
