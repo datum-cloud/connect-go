@@ -3,7 +3,7 @@ module go.datum.net/connect-go
 go 1.27.5
 
 require (
-	github.com/dunglas/httpsfv v1.1.1
+	github.com/dunglas/httpsfv v1.1.2
 	github.com/quic-go/connect-ip-go v0.8.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/vishvananda/netlink v1.3.1
