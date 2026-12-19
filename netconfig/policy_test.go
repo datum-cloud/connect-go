@@ -2,13 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || darwin
-
 package netconfig
 
 import (
 	"net/netip"
 	"testing"
+
+	"go.datum.net/connect-go"
 )
 
 func TestValidateAllowedAssignment(t *testing.T) {
@@ -79,6 +79,39 @@ func TestValidateMTU(t *testing.T) {
 	} {
 		if err := validateMTU(mtu); (err == nil) != allow {
 			t.Errorf("validateMTU(%d) error = %v, want allowed = %v", mtu, err, allow)
+		}
+	}
+}
+
+func TestRoutePolicyCheck(t *testing.T) {
+	policy := RoutePolicy{
+		AllowedAddressPrefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/48")},
+		AllowedPrefixes:        []netip.Prefix{netip.MustParsePrefix("2001:db8:ff::/48")},
+	}
+	good := connect.Network{
+		Prefix:  netip.MustParsePrefix("2001:db8:1::/96"),
+		Address: netip.MustParseAddr("2001:db8:1::1"),
+		Routes:  []netip.Prefix{netip.MustParsePrefix("2001:db8:ff::/48")},
+		MTU:     1280,
+	}
+	if err := policy.Check(good); err != nil {
+		t.Fatalf("Check(%v) = %v", good, err)
+	}
+	for name, change := range map[string]func(*connect.Network){
+		"no address":         func(nw *connect.Network) { nw.Address = netip.Addr{} },
+		"link-local address": func(nw *connect.Network) { nw.Address = netip.MustParseAddr("fe80::1") },
+		"small MTU":          func(nw *connect.Network) { nw.MTU = 1279 },
+		"assignment outside": func(nw *connect.Network) {
+			nw.Prefix = netip.MustParsePrefix("2001:db8:9::/96")
+			nw.Address = netip.MustParseAddr("2001:db8:9::1")
+		},
+		"route outside": func(nw *connect.Network) { nw.Routes = []netip.Prefix{netip.MustParsePrefix("2001:db8:9::/48")} },
+		"default route": func(nw *connect.Network) { nw.Routes = []netip.Prefix{netip.MustParsePrefix("::/0")} },
+	} {
+		nw := good
+		change(&nw)
+		if err := policy.Check(nw); err == nil {
+			t.Errorf("%s: Check(%v) = nil, want an error", name, nw)
 		}
 	}
 }

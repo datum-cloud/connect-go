@@ -164,6 +164,34 @@ What the client gives you:
 - **Network changes.** Call `NetworkChanged()` when the host's network changes, such as Wi-Fi to cellular, and the client reconnects at once instead of waiting for the old path to time out.
 - **Counters.** `Stats()` returns packets and bytes each way, reconnects, dropped packets and the current path.
 
+## TUN or userspace
+
+The client moves packets through a `Device`. Pick one of two kinds:
+
+- **A TUN interface** (`tun.Create`, with `netconfig.ApplyWithPolicy`). The tunnel is a network interface on the host, so every program on the host, and the OS's own name resolution, reaches the VPC through the routes. Creating and configuring it needs root or `CAP_NET_ADMIN` on Linux and administrator rights on macOS. Use it for a VPN-style client that routes the whole host.
+- **A userspace network stack** (`netstack.New`). The device runs gVisor's TCP/IP stack inside your program, so it needs no TUN interface, no root and no changes to the host. Only the connections your program opens through the device use the tunnel: `DialContext` (TCP or UDP, by address or by name), `ListenTCP`, `ListenUDP`, `Ping` and `Resolver`. Other programs, and your program's ordinary sockets, are unaffected. Use it to embed the client in an application, a test or a container without privileges.
+
+A userspace device gets the network the same way a TUN interface does: apply the network of each `up` or `fallback` event to it.
+
+```go
+dev, err := netstack.New(netstack.Options{
+	DNSServers: []netip.Addr{netip.MustParseAddr("2001:db8:1::53")}, // a resolver in the VPC; optional
+	Policy:     &policy,                                              // the same netconfig.RoutePolicy; optional
+})
+if err != nil {
+	return err
+}
+defer dev.Close()
+
+// In the event reader, for connect.StateUp and connect.StateFallback:
+err = dev.Apply(ev.Network)
+
+// Anywhere, once Run has started; the dial waits for the first network:
+web := &http.Client{Transport: &http.Transport{DialContext: dev.DialContext}}
+```
+
+A `down` event needs nothing: the device keeps its address while the client reconnects and gets the same address back, so open connections carry on. Without a `Policy`, `Apply` accepts any IPv6 assignment and routes, because they steer only the program's own connections. The provider assigns no DNS servers, so name lookups need `Options.DNSServers`. [`netstack.Example`](netstack/example_test.go) is a compiled, complete version.
+
 ## Packages
 
 | Package | What it does |
@@ -172,9 +200,10 @@ What the client gives you:
 | [`connect-go/masque`](masque/doc.go) | The MASQUE CONNECT-IP tunnel's `Config`: HTTP/3, falling back to HTTP/2 and moving back to HTTP/3 without a reconnect. `Dial` opens one session without a client; `GrantFile` and `GrantEnv` read the grant authority's credential JSON |
 | [`connect-go/credential`](credential/credential.go) | Bearer token sources: `Static`, `File` (reread on every attempt), `Env` and `Func` |
 | [`connect-go/tun`](tun/tun.go) | Opens a `Device` on a TUN interface (`Create`), or on a descriptor that an OS VPN framework hands over (`FromFD`) |
+| [`connect-go/netstack`](netstack/netstack.go) | A `Device` with a userspace TCP/IP stack (gVisor) inside the program: no TUN interface and no root. `Apply` gives it the reported network; `DialContext`, `ListenTCP`, `ListenUDP`, `Ping` and `Resolver` reach the VPC through the tunnel |
 | [`connect-go/packetio`](packetio/packetio.go) | A `Device` without an interface: the application hands packets in with `SendPacket` and takes them out with `ReceivePacket`, as a mobile VPN extension with a packet flow needs |
-| [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux TUN or macOS utun interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
-| [`connect-go/masque/masquetest`](masque/masquetest/provider.go) | An in-process MASQUE provider for your tests. It speaks real CONNECT-IP over HTTP/3 and HTTP/2 on localhost, and can refuse HTTP/3, rotate its token, end sessions with a `SESSION_END` reason, change the network mid-session, support other contract versions and record the requests it gets |
+| [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux TUN or macOS utun interface: MTU, address and routes, removing what an earlier network left behind. `RoutePolicy.Check` tests a network against a policy on any platform. The only package that changes the OS, and optional |
+| [`connect-go/masque/masquetest`](masque/masquetest/provider.go) | An in-process MASQUE provider for your tests. It speaks real CONNECT-IP over HTTP/3 and HTTP/2 on localhost, and can refuse HTTP/3, rotate its token, end sessions with a `SESSION_END` reason, change the network mid-session, support other contract versions, send packets from a peer of the test's own with `SendPacket`, and record the requests it gets |
 
 ## How a MASQUE connection works
 
@@ -189,9 +218,9 @@ The client always uses TLS 1.3 or later and verifies the provider's certificate,
 
 ## Known limits
 
-- **Platforms.** Every package builds on Linux, macOS and Windows. Linux and macOS are supported: `netconfig` configures a Linux TUN interface or a macOS utun interface, and returns `errors.ErrUnsupported` on other platforms, as `tun.FromFD` does on Windows. An app inside a macOS NetworkExtension applies the network through the extension instead. A userspace network stack for embedding comes later.
+- **Platforms.** Every package builds on Linux, macOS and Windows. Linux and macOS are supported: `netconfig` configures a Linux TUN interface or a macOS utun interface, and returns `errors.ErrUnsupported` on other platforms, as `tun.FromFD` does on Windows. An app inside a macOS NetworkExtension applies the network through the extension instead. `netstack` needs no OS support or privileges; its tests run on Linux and macOS.
 - **Configured by hand.** There is no connection profile from Datum's API yet. You set the endpoint, VPC and credential in `masque.Config` and the credential source.
-- **IPv6 only, one VPC, no DNS.** The provider carries IPv6 only, so IPv4-only workloads are unreachable. A client joins one VPC. Dial workloads by address.
+- **IPv6 only, one VPC, no DNS from the provider.** The provider carries IPv6 only, so IPv4-only workloads are unreachable. A client joins one VPC. The provider assigns no DNS servers: dial workloads by address, or give a `netstack` device a DNS server in the VPC.
 - **Moving back to HTTP/3 opens a new session.** The provider ends the HTTP/2 session as it admits the HTTP/3 one, so packets in flight during the swap can be lost. If the provider admits HTTP/3 and then refuses it with a 503 because its MTU probe failed, the tunnel reconnects.
 - **Contract 0.2 needs a provider that speaks it.** The client sends `Galactic-Contract-Version: 0.2`, and contract versions below 1 are incompatible with each other. Against a provider that supports only 0.1 the client stops as `incompatible`. No provider release has been tested against this version; the tests use an in-process fixture.
 - **Two clients on one connector stop each other.** The provider keeps one session per connector. The client that took over keeps it, and the other stops as `replaced` instead of fighting for it.
