@@ -164,7 +164,9 @@ func (d *driver) NetworkChanged() {
 // off as an HTTP/3 failure does, and a 503 with a Retry-After schedules the
 // next attempt after that delay without lengthening the backoff. Only once
 // the HTTP/2 session has ended too does a 401 or 403 end Run with an error
-// wrapping connect.ErrCredentialRefused.
+// wrapping connect.ErrCredentialRefused, unless r is a connect.RefusalPolicy
+// that counts the refusal as final, as the Client does a Connector key's
+// 403: that refusal ends Run at once.
 //
 // When the provider ends a session with a SESSION_END capsule, Run returns a
 // *connect.SessionEndedError with its reason, except where a move treats an
@@ -402,6 +404,14 @@ func credentialRefused(err error) bool {
 	return ok && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden)
 }
 
+// finalRefusal reports whether r, when it is a connect.RefusalPolicy, counts
+// the credential refusal err as final.
+func finalRefusal(r connect.Reporter, err error) bool {
+	rp, ok := r.(connect.RefusalPolicy)
+	se, isStatus := errors.AsType[*StatusError](err)
+	return ok && isStatus && rp.FinalRefusal(se.Code)
+}
+
 // endsRun reports whether err is a session the provider ended with a reason
 // that ends the Run whether or not a move is in progress: another client
 // took over the connector (1), or the credential was retired (2).
@@ -569,6 +579,12 @@ func (d *driver) forward(ctx context.Context, cfg Config, first Session, reporte
 						d.h3Failed()
 					}
 					return fmt.Errorf("masque: moving back to HTTP/3 failed after the provider ended the HTTP/2 session: %w (HTTP/3: %w)", pending, u.err)
+				}
+				if refused && finalRefusal(r, u.err) {
+					// The credential source counts this refusal as final,
+					// as a Connector key does a 403: no later move or
+					// reconnect can succeed, so the run ends.
+					return fmt.Errorf("%w: moving back to HTTP/3: %w", connect.ErrCredentialRefused, u.err)
 				}
 				// The HTTP/2 session still works: keep it and try again
 				// later.

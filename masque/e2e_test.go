@@ -180,12 +180,18 @@ func start(t *testing.T, cfg masque.Config, src connect.CredentialSource) *harne
 // startWithBackoff is start with the client's reconnect backoff.
 func startWithBackoff(t *testing.T, cfg masque.Config, src connect.CredentialSource, backoff connect.Backoff) *harness {
 	t.Helper()
-	client, err := connect.New(connect.Config{
+	return startClient(t, connect.Config{
 		MASQUE:     cfg,
 		Credential: src,
 		Backoff:    backoff,
 		Logger:     quietLogger(),
 	})
+}
+
+// startClient runs a client built from ccfg on a test device.
+func startClient(t *testing.T, ccfg connect.Config) *harness {
+	t.Helper()
+	client, err := connect.New(ccfg)
 	if err != nil {
 		t.Fatal(err)
 	}

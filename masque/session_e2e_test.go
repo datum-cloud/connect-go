@@ -316,7 +316,7 @@ func TestRequestsCarryTheContractVersion(t *testing.T) {
 // IncompatibleContract carrying the supported versions, and neither tries
 // HTTP/2 nor retries.
 func TestRefusedContractVersionIsTerminal(t *testing.T) {
-	supported := []string{"0.3", "1.0"}
+	supported := []string{"0.4", "1.0"}
 	for _, v := range []masque.HTTP{masque.HTTPAuto, masque.HTTPH3, masque.HTTPH2} {
 		t.Run(string(v), func(t *testing.T) {
 			p := masquetest.New(t, masquetest.Options{ContractVersions: supported})

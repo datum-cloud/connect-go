@@ -22,13 +22,14 @@ import (
 	"log/slog"
 	"net/netip"
 	"sync"
+	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
 )
 
 // ContractVersion is the Datum Connect SDK contract version this SDK meets.
 // The connect package re-exports it.
-const ContractVersion = "0.2"
+const ContractVersion = "0.3"
 
 // Credential is what the client authenticates with: a [BearerToken]. The
 // set is closed.
@@ -51,6 +52,50 @@ func Equal(a, b Credential) bool {
 // rereads a file or a keychain picks up a rotated credential.
 type CredentialSource interface {
 	Credential(ctx context.Context) (Credential, error)
+}
+
+// AudienceSource is implemented by a CredentialSource whose credentials
+// name the gateway they are meant for. The client calls CredentialFor in
+// place of Credential, for every attempt and every refetch, and a driver
+// that dials again during a run gets its credential the same way.
+// audience is the host of the configured authority, in lowercase and
+// without a port.
+type AudienceSource interface {
+	CredentialSource
+	CredentialFor(ctx context.Context, audience string) (Credential, error)
+}
+
+// KeySource is implemented by an AudienceSource that signs a new credential
+// with a key for every attempt, such as a Connector key. A provider may
+// learn of a newly authorized key only some time after it was authorized,
+// so the client treats the source's refusals differently from those of
+// other sources:
+//
+//   - a 401 before the tunnel came up is retried with a new credential,
+//     after waits of 1, 2, 4 and then 8 seconds, until Propagation after the
+//     first 401 since the client started or a tunnel last came up. A 401 at
+//     or after that deadline revokes the credential;
+//   - a 403 revokes the credential at once, whether it refused the attempt's
+//     session or a move's new session.
+//
+// The client is created only when the host of its authority is a name, not
+// an IP address, and its VPC is the source's.
+type KeySource interface {
+	AudienceSource
+	// VPC is the VPC the key is authorized for, as namespace/name.
+	VPC() string
+	// Propagation is how long after the first 401 the client keeps
+	// retrying. It must be positive.
+	Propagation() time.Duration
+}
+
+// RefusalPolicy is implemented by a Reporter whose credential source treats
+// some refusals as final, as a KeySource does a 403. A driver that keeps a
+// tunnel up when a move's new session refuses the credential asks
+// FinalRefusal with the HTTP status, and when it reports true ends Run with
+// an error wrapping [ErrCredentialRefused] instead.
+type RefusalPolicy interface {
+	FinalRefusal(status int) bool
 }
 
 // BearerToken is a credential sent as an HTTP bearer token.

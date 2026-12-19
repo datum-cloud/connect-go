@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package credential provides connect.CredentialSource implementations
-// that supply a bearer token. The MASQUE grant JSON sources, GrantFile and
-// GrantEnv, live in the masque package.
+// that supply a bearer token: Static, File, Env and Func return one that
+// someone else issued, and ConnectorKey signs a new one with an Ed25519 key
+// for every attempt. The MASQUE grant JSON sources, GrantFile and GrantEnv,
+// live in the masque package.
 package credential
 
 import (

@@ -33,7 +33,7 @@ go get go.datum.net/connect-go@main
 
 Go records it as a pseudo-version that pins that commit.
 
-The SDK's release version and the SDK contract version it speaks are separate numbers. The release version is the module's Git tag, or a pseudo-version for an untagged commit, and tracks the Go API. The contract version is the wire behavior the client agrees on with a provider, sent as `Galactic-Contract-Version` and reported by `connect.ContractVersion`. This version of the SDK speaks contract 0.2.
+The SDK's release version and the SDK contract version it speaks are separate numbers. The release version is the module's Git tag, or a pseudo-version for an untagged commit, and tracks the Go API. The contract version is the wire behavior the client agrees on with a provider, sent as `Galactic-Contract-Version` and reported by `connect.ContractVersion`. This version of the SDK speaks contract 0.3.
 
 The module needs Go 1.27.5 or later. Its root package is named `connect`, so the import path ends in `connect-go` but code refers to `connect`:
 
@@ -160,7 +160,7 @@ When upgrading a persistent TUN interface, recreate it or remove routes installe
 What the client gives you:
 
 - **Events and snapshots.** `Events()` reports each state change: `connecting`, `up` (on the preferred path), `fallback` (on a fallback path, such as MASQUE over HTTP/2), `down` (reconnecting), and the terminal `revoked`, `replaced` (another client took over the connector) and `incompatible` (the provider doesn't support this SDK's contract version, which the error carries). When the provider changes the network during a session, such as new routes, the client sends another `up` or `fallback` event with the new network, without a reconnect. When a reader falls behind, the oldest buffered event is dropped, so the newest always arrives. `State()` and `Network()` return the current state and network at any time.
-- **Reconnects.** The client reconnects with exponential backoff and gets the same address back. When the provider refuses the credential, the client asks the credential source once more, which covers expiry and rotation, and stops if the fresh credential is refused too.
+- **Reconnects.** The client reconnects with exponential backoff and gets the same address back. When the provider refuses the credential, the client asks the credential source once more, which covers expiry and rotation, and stops if the fresh credential is refused too. A Connector key instead retries a 401 with a new token for up to 30 seconds, while the provider learns of a newly authorized key, and stops at a 403.
 - **Network changes.** Call `NetworkChanged()` when the host's network changes, such as Wi-Fi to cellular, and the client reconnects at once instead of waiting for the old path to time out.
 - **Counters.** `Stats()` returns packets and bytes each way, reconnects, dropped packets and the current path.
 
@@ -170,7 +170,7 @@ What the client gives you:
 |---------|--------------|
 | [`connect-go`](doc.go) (package `connect`) | The client: `Client`, created by `New` from a `Config`, `Device`, the `BearerToken` credential, `Network`, states, events and errors. Makes no OS calls |
 | [`connect-go/masque`](masque/doc.go) | The MASQUE CONNECT-IP tunnel's `Config`: HTTP/3, falling back to HTTP/2 and moving back to HTTP/3 without a reconnect. `Dial` opens one session without a client; `GrantFile` and `GrantEnv` read the grant authority's credential JSON |
-| [`connect-go/credential`](credential/credential.go) | Bearer token sources: `Static`, `File` (reread on every attempt), `Env` and `Func` |
+| [`connect-go/credential`](credential/credential.go) | Bearer token sources: `Static`, `File` (reread on every attempt), `Env` and `Func`, and `ConnectorKey`, which signs a new token with an Ed25519 key for every attempt |
 | [`connect-go/tun`](tun/tun.go) | Opens a `Device` on a TUN interface (`Create`), or on a descriptor that an OS VPN framework hands over (`FromFD`) |
 | [`connect-go/packetio`](packetio/packetio.go) | A `Device` without an interface: the application hands packets in with `SendPacket` and takes them out with `ReceivePacket`, as a mobile VPN extension with a packet flow needs |
 | [`connect-go/netconfig`](netconfig/doc.go) | Applies a `Network` to a Linux TUN or macOS utun interface: MTU, address and routes, removing what an earlier network left behind. The only package that changes the OS, and optional |
@@ -193,7 +193,7 @@ The client always uses TLS 1.3 or later and verifies the provider's certificate,
 - **Configured by hand.** There is no connection profile from Datum's API yet. You set the endpoint, VPC and credential in `masque.Config` and the credential source.
 - **IPv6 only, one VPC, no DNS.** The provider carries IPv6 only, so IPv4-only workloads are unreachable. A client joins one VPC. Dial workloads by address.
 - **Moving back to HTTP/3 opens a new session.** The provider ends the HTTP/2 session as it admits the HTTP/3 one, so packets in flight during the swap can be lost. If the provider admits HTTP/3 and then refuses it with a 503 because its MTU probe failed, the tunnel reconnects.
-- **Contract 0.2 needs a provider that speaks it.** The client sends `Galactic-Contract-Version: 0.2`, and contract versions below 1 are incompatible with each other. Against a provider that supports only 0.1 the client stops as `incompatible`. No provider release has been tested against this version; the tests use an in-process fixture.
+- **Contract 0.3 needs a provider that speaks it.** The client sends `Galactic-Contract-Version: 0.3`, and contract versions below 1 are incompatible with each other. Against a provider that supports only 0.1 or 0.2 the client stops as `incompatible`. No provider release has been tested against this version; the tests use an in-process fixture.
 - **Two clients on one connector stop each other.** The provider keeps one session per connector. The client that took over keeps it, and the other stops as `replaced` instead of fighting for it.
 
 [CONFORMANCE.md](CONFORMANCE.md) maps each of the SDK contract's conformance scenarios to the tests that prove it. All of them are covered.
