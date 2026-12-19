@@ -172,6 +172,9 @@ type session struct {
 	reset func()
 	// send writes raw capsule bytes to the session.
 	send func([]byte) error
+	// deliver sends one IP packet to the session's client, as the
+	// provider sends a Handler's replies.
+	deliver func(pkt []byte) error
 }
 
 // New starts a provider on a localhost port and stops it when tb's test
@@ -369,6 +372,21 @@ func (p *Provider) SendCapsule(raw []byte) error {
 	return s.send(raw)
 }
 
+// SendPacket sends pkt to the client of the open session, as if a peer
+// on the VPC had sent it, the way the provider sends a Handler's replies.
+// It lets a test serve the client from a peer that answers on its own
+// time, such as a network stack, rather than only in reply to a packet.
+// It fails when no session is open.
+func (p *Provider) SendPacket(pkt []byte) error {
+	p.mu.Lock()
+	s := p.current
+	p.mu.Unlock()
+	if s == nil {
+		return errors.New("masquetest: no open session")
+	}
+	return s.deliver(pkt)
+}
+
 // SetNetwork changes the prefix and routes the provider assigns and
 // advertises to the sessions it admits from now on, and tells the open
 // session nothing.
@@ -556,6 +574,9 @@ func (p *Provider) serveH3(w http.ResponseWriter, r *http.Request) {
 	}
 	s := p.register("h3", r, &session{
 		send: write,
+		deliver: func(pkt []byte) error {
+			return str.SendDatagram(append([]byte{0}, pkt...))
+		},
 		end: func(value []byte) {
 			if value != nil {
 				_ = write(capsule(capsuleSessionEnd, value))
@@ -699,7 +720,8 @@ func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var aborted atomic.Bool
 	s := p.register("h2", r, &session{
-		send: write,
+		send:    write,
+		deliver: func(pkt []byte) error { return write(datagramCapsule(pkt)) },
 		end: func(value []byte) {
 			if value != nil {
 				_ = write(capsule(capsuleSessionEnd, value))
