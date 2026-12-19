@@ -78,7 +78,7 @@ func run() int {
 	dns := fs.String("dns", os.Getenv("MASQUE_DNS_SERVERS"), "comma-separated IPv6 addresses of DNS servers in the VPC, for names in -dial and -url ($MASQUE_DNS_SERVERS)")
 	allowedRoutes := fs.String("allow-route", os.Getenv("MASQUE_ALLOWED_ROUTES"), "comma-separated IPv6 prefixes the provider may route; optional ($MASQUE_ALLOWED_ROUTES)")
 	allowedAddresses := fs.String("allow-address", os.Getenv("MASQUE_ALLOWED_ADDRESSES"), "comma-separated IPv6 prefixes the provider may assign an address from; optional ($MASQUE_ALLOWED_ADDRESSES)")
-	timeout := fs.Duration("timeout", 30*time.Second, "how long each check may take, including the wait for the tunnel")
+	timeout := fs.Duration("timeout", 30*time.Second, "how long to wait for the tunnel to come up, and how long each check may take")
 	_ = fs.Parse(os.Args[1:])
 
 	c := checks{count: *count, dial: *dial, url: *url, timeout: *timeout}
@@ -101,7 +101,7 @@ func run() int {
 			continue
 		}
 		a, err := netip.ParseAddr(v)
-		if err != nil {
+		if err != nil || !a.Is6() || a.Is4In6() {
 			return configError(fmt.Sprintf("-dns: %q is not an IPv6 address", v))
 		}
 		opts.DNSServers = append(opts.DNSServers, a)
@@ -145,7 +145,8 @@ func configError(msg string) int {
 
 // session runs client on dev, applies each network it reports, runs the
 // checks once the tunnel is first up, and returns the exit code: 0 when
-// the checks pass or ctx ends first.
+// the checks pass or ctx ends first. It gives up with exitFailed when the
+// tunnel isn't up within c.timeout.
 func session(ctx context.Context, client *connect.Client, dev *netstack.Device, c checks, log *slog.Logger, out io.Writer) int {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -155,6 +156,10 @@ func session(ctx context.Context, client *connect.Client, dev *netstack.Device, 
 
 	started := false
 	checksDone := make(chan bool, 1)
+	// The client retries most failures for as long as Run lasts, so bound
+	// the wait for the first network.
+	firstUp := time.NewTimer(c.timeout)
+	defer firstUp.Stop()
 	stopRun := func() {
 		cancel()
 		<-runErr
@@ -184,6 +189,10 @@ func session(ctx context.Context, client *connect.Client, dev *netstack.Device, 
 			}
 			log.Error("stopped", "err", cli.DownText(err))
 			return exitFailed
+		case <-firstUp.C:
+			log.Error("the tunnel did not come up in time", "timeout", c.timeout)
+			stopRun()
+			return exitFailed
 		case ok := <-checksDone:
 			cancel()
 			<-runErr
@@ -203,6 +212,7 @@ func session(ctx context.Context, client *connect.Client, dev *netstack.Device, 
 					"address", ev.Network.Address, "routes", ev.Network.Routes)
 				if !started {
 					started = true
+					firstUp.Stop()
 					go func() { checksDone <- runChecks(ctx, dev, c, out) }()
 				}
 			case connect.StateDown:

@@ -189,3 +189,27 @@ func TestSessionFailedCheck(t *testing.T) {
 		t.Fatalf("session exit code = %d, want %d; output:\n%s", code, exitFailed, out.String())
 	}
 }
+
+// TestSessionTunnelNeverUp checks that the example gives up with exit
+// code 1 when the tunnel isn't up within -timeout, rather than waiting
+// while the client retries.
+func TestSessionTunnelNeverUp(t *testing.T) {
+	p := masquetest.New(t, masquetest.Options{
+		VPC:           vpc,
+		Host:          gateway,
+		AuthorizedKey: ed25519.NewKeyFromSeed(testKey).Public().(ed25519.PublicKey),
+		NoAssignment:  true,
+	})
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	start := time.Now()
+	code := session(ctx, newClient(t, p), newDevice(t), checks{to: workload, count: 1, timeout: 2 * time.Second},
+		slog.New(slog.NewTextHandler(io.Discard, nil)), &out)
+	if code != exitFailed {
+		t.Fatalf("session exit code = %d, want %d; output:\n%s", code, exitFailed, out.String())
+	}
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Errorf("session took %v to give up, want about the 2s timeout", elapsed)
+	}
+}

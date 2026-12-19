@@ -59,6 +59,7 @@ Every flag also reads an environment variable.
 | `-dial`            | `MASQUE_DIAL`            | `host:port` to open a TCP connection to (userspace only)                                                                                                  |
 | `-url`             | `MASQUE_URL`             | `http://` or `https://` URL to GET; a status below 400 passes (userspace only)                                                                           |
 | `-dns`             | `MASQUE_DNS_SERVERS`     | Comma-separated IPv6 addresses of DNS servers in the VPC, for names in `-dial` and `-url` (userspace only)                                               |
+| `-timeout`        |                          | How long to wait for the tunnel to come up, and how long each check may take. Default `30s` (userspace only) |
 
 The `example:*` tasks also accept the older `.env` names `GRANT_FILE` and `CA_FILE` for `MASQUE_CREDENTIAL_FILE` and `MASQUE_CA_FILE`.
 
