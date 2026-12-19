@@ -201,7 +201,7 @@ func TestNewSessionReason2BeforeTheMoveCompletes(t *testing.T) {
 // refused for its contract version, with a 404, or without an IPv6 prefix
 // only fails the move, which keeps the old session and the run.
 func TestRefusedMoveKeepsTheOldSession(t *testing.T) {
-	versions := http.Header{"Galactic-Contract-Versions": {"0.3"}}
+	versions := http.Header{"Galactic-Contract-Versions": {"0.4"}}
 	refusals := map[string]error{
 		"contract version": newStatusError(HTTPH3, http.StatusBadRequest, versions),
 		"404":              &StatusError{HTTP: HTTPH3, Code: http.StatusNotFound},

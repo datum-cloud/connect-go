@@ -11,7 +11,9 @@
 // as Datum's provider does. It follows the provider's rules that a client
 // can observe: the :authority must match exactly, a missing credential gets
 // 401 and a wrong credential or VPC 403, and a connector has one session at
-// a time, so admitting a new session ends the previous one. It assigns the
+// a time, so admitting a new session ends the previous one. With
+// [Options.AuthorizedKey] it also verifies Connector key tokens as the
+// provider does. It assigns the
 // configured prefix, advertises the configured routes, and hands every
 // packet a client sends to a handler, by default [EchoResponder].
 //
@@ -23,6 +25,7 @@ package masquetest
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
@@ -62,7 +65,7 @@ var (
 	DefaultRoutes = []netip.Prefix{netip.MustParsePrefix("fd20:0:ff::/48")}
 	// DefaultContractVersions is the contract version the provider
 	// supports unless Options says otherwise.
-	DefaultContractVersions = []string{"0.2"}
+	DefaultContractVersions = []string{"0.3"}
 )
 
 // Reasons the provider gives with SESSION_END, as the contract defines them.
@@ -85,6 +88,8 @@ type Request struct {
 	Status int
 	// Header holds the request's headers, with canonical names.
 	Header http.Header
+	// Time is when the request arrived.
+	Time time.Time
 }
 
 // Options configures a Provider. Zero values take the defaults above.
@@ -115,6 +120,21 @@ type Options struct {
 	// Handler answers each packet a client sends, returning the packets
 	// to send back. Nil means EchoResponder.
 	Handler func(pkt []byte) [][]byte
+	// Host is the host name the provider expects in :authority, with its
+	// port, in place of its address. It lets a test use a credential that
+	// names the gateway host, such as a Connector key's. Config then
+	// dials the provider's address and verifies its certificate, which is
+	// issued for localhost, as localhost.
+	Host string
+	// AuthorizedKey is an Ed25519 public key whose Connector key tokens
+	// (dck1.<payload>.<signature>) the provider accepts for VPC, as the
+	// provider does: the token must be signed by the key and name the
+	// key, the request's Galactic-VPC and the host of :authority, and the
+	// request must arrive between 60 s before its iat and 60 s after its
+	// exp, which is at most 300 s after iat. A token that fails those
+	// checks gets 401, and a valid one for another VPC 403. Nil accepts
+	// Token only.
+	AuthorizedKey ed25519.PublicKey
 }
 
 // Provider is an in-process MASQUE CONNECT-IP provider.
@@ -136,6 +156,8 @@ type Provider struct {
 	h3Status int
 	status   int         // refuse every request with it, after the checks
 	header   http.Header // headers to refuse with status
+	keyCode  int         // refuse valid key tokens with it, until keyUntil
+	keyUntil time.Time   // zero refuses with keyCode for good
 	current  *session
 	admitted []string
 	requests []Request
@@ -208,9 +230,14 @@ func New(tb testing.TB, opts Options) *Provider {
 	if err != nil {
 		tb.Fatalf("masquetest: listen: %v", err)
 	}
+	authority := tcp.Addr().String()
+	if opts.Host != "" {
+		_, port, _ := net.SplitHostPort(authority)
+		authority = net.JoinHostPort(opts.Host, port)
+	}
 	p := &Provider{
 		opts:      opts,
-		authority: tcp.Addr().String(),
+		authority: authority,
 		roots:     roots,
 		tcp:       tcp,
 		udp:       udp,
@@ -238,18 +265,36 @@ func New(tb testing.TB, opts Options) *Provider {
 }
 
 // Config is a masque.Config that reaches this provider. Its DialTimeout is
-// one second, so a test with DisableHTTP3 falls back quickly.
+// one second, so a test with DisableHTTP3 falls back quickly. With
+// Options.Host, its Authority names that host, and its Endpoint and
+// ServerName are the provider's address and localhost.
 func (p *Provider) Config() masque.Config {
-	return masque.Config{
+	cfg := masque.Config{
 		Authority:   p.authority,
 		RootCAs:     p.roots,
 		VPC:         p.opts.VPC,
 		DialTimeout: time.Second,
 	}
+	if p.opts.Host != "" {
+		cfg.Endpoint = p.tcp.Addr().String()
+		cfg.ServerName = "localhost"
+	}
+	return cfg
 }
 
 // Authority is the provider's host:port, which it expects as :authority.
 func (p *Provider) Authority() string { return p.authority }
+
+// RefuseKey makes the provider answer every request whose Connector key
+// token passes its checks with code until until, as the provider answers
+// 401 for a key it doesn't know of yet and 403 for a key authorized for
+// another VPC. A zero until refuses until the next call; a zero code
+// admits valid key tokens again.
+func (p *Provider) RefuseKey(code int, until time.Time) {
+	p.mu.Lock()
+	p.keyCode, p.keyUntil = code, until
+	p.mu.Unlock()
+}
 
 // RootCAs verifies the provider's certificate, issued for 127.0.0.1 and
 // localhost.
@@ -313,7 +358,7 @@ func (p *Provider) Requests() []Request {
 	defer p.mu.Unlock()
 	out := make([]Request, len(p.requests))
 	for i, r := range p.requests {
-		out[i] = Request{HTTP: r.HTTP, Status: r.Status, Header: r.Header.Clone()}
+		out[i] = Request{HTTP: r.HTTP, Status: r.Status, Header: r.Header.Clone(), Time: r.Time}
 	}
 	return out
 }
@@ -460,7 +505,11 @@ func (p *Provider) admit(r *http.Request) (int, http.Header) {
 	if !ok || token == "" {
 		return http.StatusUnauthorized, nil
 	}
-	if token != p.Token() || r.Header.Get("Galactic-VPC") != p.opts.VPC {
+	if p.opts.AuthorizedKey != nil && strings.HasPrefix(token, keyTokenPrefix) {
+		if code := p.admitKey(r, token); code != 0 {
+			return code, nil
+		}
+	} else if token != p.Token() || r.Header.Get("Galactic-VPC") != p.opts.VPC {
 		return http.StatusForbidden, nil
 	}
 	if !slices.Contains(p.opts.ContractVersions, r.Header.Get("Galactic-Contract-Version")) {
@@ -474,7 +523,7 @@ func (p *Provider) admit(r *http.Request) (int, http.Header) {
 // record keeps the request and the status it got.
 func (p *Provider) record(transport string, r *http.Request, status int) {
 	p.mu.Lock()
-	p.requests = append(p.requests, Request{HTTP: transport, Status: status, Header: r.Header.Clone()})
+	p.requests = append(p.requests, Request{HTTP: transport, Status: status, Header: r.Header.Clone(), Time: time.Now()})
 	p.mu.Unlock()
 }
 
@@ -499,7 +548,7 @@ func (p *Provider) register(transport string, r *http.Request, s *session) *sess
 	old := p.current
 	p.current = s
 	p.admitted = append(p.admitted, transport)
-	p.requests = append(p.requests, Request{HTTP: transport, Status: http.StatusOK, Header: r.Header.Clone()})
+	p.requests = append(p.requests, Request{HTTP: transport, Status: http.StatusOK, Header: r.Header.Clone(), Time: time.Now()})
 	p.mu.Unlock()
 	if old != nil {
 		var value []byte

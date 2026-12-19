@@ -58,8 +58,8 @@ func plain(s string) string { return link.ReplaceAllString(s, "$1") }
 // scenario names a test, and every test it names exists.
 func TestMatrix(t *testing.T) {
 	scenarios := contractScenarios(t)
-	if len(scenarios) != 75 {
-		t.Errorf("the contract at %s has %d scenarios; contract 0.2 has 75", ContractRevision, len(scenarios))
+	if len(scenarios) != 83 {
+		t.Errorf("the contract at %s has %d scenarios; contract 0.3 has 83", ContractRevision, len(scenarios))
 	}
 	want := map[string]string{}
 	for _, s := range scenarios {

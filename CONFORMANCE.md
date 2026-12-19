@@ -1,11 +1,11 @@
 # Conformance
 
-connect-go targets the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/7d0fadfd64383b2358d0bd5ea03da0ae73d1c473/enhancements/networking/connectors/sdks/contract.md)
-at revision `7d0fadfd64383b2358d0bd5ea03da0ae73d1c473`, contract version 0.2. The
-contract and its [MASQUE transport](https://github.com/datum-cloud/enhancements/blob/7d0fadfd64383b2358d0bd5ea03da0ae73d1c473/enhancements/networking/connectors/sdks/transports/masque.md) prove
+connect-go targets the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/contract.md)
+at revision `fd0f1a881185d70bc88a97dd8229fdc21107d3a4`, contract version 0.3. The
+contract and its [MASQUE transport](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/transports/masque.md) prove
 conformance with the scenarios in their Conformance sections:
-[the contract's](https://github.com/datum-cloud/enhancements/blob/7d0fadfd64383b2358d0bd5ea03da0ae73d1c473/enhancements/networking/connectors/sdks/contract.md#conformance) Core, Credentials, Session
-and Devices scenarios, and [the MASQUE transport's](https://github.com/datum-cloud/enhancements/blob/7d0fadfd64383b2358d0bd5ea03da0ae73d1c473/enhancements/networking/connectors/sdks/transports/masque.md#conformance).
+[the contract's](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/contract.md#conformance) Core, Credentials, Session
+and Devices scenarios, and [the MASQUE transport's](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/transports/masque.md#conformance).
 The tables below map each scenario to the connect-go tests that prove it.
 
 - **Covered** means the listed tests prove the scenario.
@@ -115,6 +115,14 @@ Conformance section allows.
 | CRED-04 | Environment and callback sources | Covered | `credential.TestEnv`, `credential.TestFunc`, `credential.ExampleFunc` |
 | CRED-05 | A grant and a bare credential are both read | Covered | `masque.TestParseGrant`, `masque.TestGrantSources` |
 | CRED-06 | The grant's VPC is available to the application | Covered | `masque.TestParseGrant`, `masque.ExampleParseGrant` |
+| CRED-07 | A Connector-key source signs a token for every attempt that galactic's rules accept, with `aud` from the host of `authority` even when `endpoint` or `serverName` differs, `exp` at most 300 seconds after `iat`, and a new nonce each time; galactic's test vector signs byte for byte | Covered | `credential.TestConnectorKeyVector`, `credential.TestConnectorKeyTokens`, `credential.TestConnectorKeyNeedsAHost`, `connect.TestAudienceSourceGetsTheAuthorityHost`, `connect.TestAudienceSourceNewClient`, `masque.TestConnectorKeyEndToEnd` |
+| CRED-08 | Creating a client with a Connector-key source fails with `InvalidConfig` for a seed that is not 32 bytes, a `keyId` that doesn't match the seed, a source VPC that differs from the client's, an IP-address authority, or a `propagation` that is not positive | Covered | `credential.TestNewConnectorKeyRejects`, `connect.TestNewChecksConnectorKey`, `masque.TestConnectorKeyRejectsAnIPAuthority` |
+| CRED-09 | A Connector key refused with 401 reports `down` with `CredentialRefused`, retries with a new token after waits of 1, 2, 4 and 8 seconds, and reports `up` when the provider accepts it before the deadline | Covered | `connect.TestConnectorKey401RetriedUntilUp`, `connect.TestConnectorKeyRetrySchedule`, `masque.TestConnectorKey401RetriedEndToEnd` |
+| CRED-10 | A Connector key still refused with 401 at the deadline is tried once at the deadline, then reports `revoked` and ends the run with `Revoked`, for the default deadline and a configured one | Covered | `connect.TestConnectorKeyRetrySchedule`, `connect.TestConnectorKey401RevokedAtTheDeadline`, `masque.TestConnectorKey401RevokedEndToEnd` |
+| CRED-11 | A Connector key refused with 403, on the attempt's session or on a move's new session, reports `revoked` and ends the run with `Revoked` without another attempt | Covered | `connect.TestConnectorKey403Revokes`, `connect.TestRefusalPolicy`, `masque.TestConnectorKey403RevokesEndToEnd`, `masque.TestConnectorKey403OnAMoveRevokesEndToEnd` |
+| CRED-12 | A network change during a Connector key's retry wait reconnects at once and doesn't move the deadline | Covered | `connect.TestConnectorKeyNetworkChangeKeepsTheDeadline` |
+| CRED-13 | A tunnel that comes up closes the deadline: a 401 after a later reconnect gets a full `propagation` again | Covered | `connect.TestConnectorKeyUpClosesTheDeadline` |
+| CRED-14 | The SDK never logs a Connector-key seed or a token it signed | Covered | `credential.TestConnectorKeyNeverPrintsSeed`, `masque.TestConnectorKeyEndToEnd`, `masque.TestConnectorKey401RetriedEndToEnd` |
 
 ## Session
 

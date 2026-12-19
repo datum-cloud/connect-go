@@ -155,7 +155,7 @@ func TestSessionEndReasons(t *testing.T) {
 // A provider that refuses the contract version ends the run in the terminal
 // incompatible state, carrying the versions it supports.
 func TestIncompatibleContractIsTerminal(t *testing.T) {
-	supported := []string{"0.3", "1.0"}
+	supported := []string{"0.4", "1.0"}
 	refusal := func(context.Context, Credential, core.Reporter) error {
 		return &IncompatibleContractError{Version: ContractVersion, Supported: supported}
 	}

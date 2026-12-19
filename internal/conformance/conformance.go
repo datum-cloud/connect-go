@@ -26,7 +26,7 @@ import (
 const (
 	// ContractRevision is the enhancements repository commit of the
 	// contract this SDK is tested against.
-	ContractRevision = "7d0fadfd64383b2358d0bd5ea03da0ae73d1c473"
+	ContractRevision = "fd0f1a881185d70bc88a97dd8229fdc21107d3a4"
 
 	contractRepo = "datum-cloud/enhancements"
 	contractDir  = "enhancements/networking/connectors/sdks/"

@@ -11,7 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,13 +85,25 @@ var stableAfter = time.Minute
 // eventBuffer is how many events Events holds for a slow reader.
 const eventBuffer = 16
 
+// keyRetryInitial and keyRetryMax pace the retries of a KeySource's
+// credential after a 401: the first wait is keyRetryInitial, and it doubles
+// up to keyRetryMax. They are variables so tests can shorten them; New
+// copies them into the Client.
+var (
+	keyRetryInitial = time.Second
+	keyRetryMax     = 8 * time.Second
+)
+
 // Config describes a Client: its MASQUE tunnel configuration, a credential
 // source, and optionally a backoff and a logger.
 type Config struct {
 	// MASQUE describes how to reach the provider and which VPC to join.
 	// Required: its Authority and VPC must be set.
 	MASQUE masque.Config
-	// Credential supplies the bearer token for every attempt. Required.
+	// Credential supplies the bearer token for every attempt. Required. A
+	// source that implements [AudienceSource] is asked for a credential
+	// for the host of MASQUE.Authority, and one that implements
+	// [KeySource] has its refusals handled as KeySource describes.
 	Credential CredentialSource
 	// Backoff bounds the wait between attempts. Zero values take
 	// DefaultBackoff's.
@@ -107,6 +123,15 @@ type Client struct {
 	// clientID is the galactic-client-id every session of this client
 	// carries: 16 random bytes in unpadded base64url.
 	clientID string
+	// audience is the host of the configured authority, lowercase and
+	// without a port, which an AudienceSource signs its credentials for.
+	audience string
+	// key is the credential source when it is a KeySource, and nil
+	// otherwise.
+	key core.KeySource
+	// keyRetryInitial and keyRetryMax pace a KeySource's retries after a
+	// 401.
+	keyRetryInitial, keyRetryMax time.Duration
 
 	// emu serializes sends on events with the state they report, so the
 	// newest event is always the last one buffered and state matches it.
@@ -129,7 +154,8 @@ type Client struct {
 
 // New validates the complete cfg and returns a Client. Every error it
 // returns wraps [ErrInvalidConfig]: a credential source or a required part
-// of the MASQUE configuration is missing or malformed.
+// of the MASQUE configuration is missing or malformed, or a [KeySource]
+// can't sign for the configured authority and VPC.
 func New(cfg Config) (*Client, error) {
 	if cfg.Credential == nil {
 		return nil, core.InvalidConfig("connect: Credential is required")
@@ -138,7 +164,41 @@ func New(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkKeySource(cfg); err != nil {
+		return nil, err
+	}
 	return newClient(cfg, d), nil
+}
+
+// checkKeySource checks that a KeySource can sign for cfg's authority and
+// VPC: the authority's host must be a name, since a key's credential names
+// the gateway's host, and the VPC must be the one the key is authorized for.
+// cfg.MASQUE is already known to be valid.
+func checkKeySource(cfg Config) error {
+	ks, ok := cfg.Credential.(core.KeySource)
+	if !ok {
+		return nil
+	}
+	if _, err := netip.ParseAddr(authorityHost(cfg.MASQUE.Authority)); err == nil {
+		return core.InvalidConfig("connect: a Connector key needs an authority whose host is a name, not the IP address in %q", cfg.MASQUE.Authority)
+	}
+	if v := ks.VPC(); v != cfg.MASQUE.VPC {
+		return core.InvalidConfig("connect: the Connector key is for VPC %q, not the client's VPC %q", v, cfg.MASQUE.VPC)
+	}
+	if p := ks.Propagation(); p <= 0 {
+		return core.InvalidConfig("connect: the Connector key's propagation %v is not positive", p)
+	}
+	return nil
+}
+
+// authorityHost is the host of authority, in lowercase and without a port
+// or IPv6 brackets.
+func authorityHost(authority string) string {
+	host := authority
+	if h, _, err := net.SplitHostPort(authority); err == nil {
+		host = h
+	}
+	return strings.ToLower(strings.Trim(host, "[]"))
 }
 
 // newClient returns a Client that runs d, filling in cfg's defaults. Tests
@@ -153,15 +213,20 @@ func newClient(cfg Config, d core.Driver) *Client {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	key, _ := cfg.Credential.(core.KeySource)
 	return &Client{
-		cfg:         cfg,
-		driver:      d,
-		log:         cfg.Logger,
-		stableAfter: stableAfter,
-		clientID:    newClientID(),
-		events:      make(chan Event, eventBuffer),
-		state:       StateDown,
-		changed:     make(chan struct{}, 1),
+		cfg:             cfg,
+		driver:          d,
+		log:             cfg.Logger,
+		stableAfter:     stableAfter,
+		clientID:        newClientID(),
+		audience:        authorityHost(cfg.MASQUE.Authority),
+		key:             key,
+		keyRetryInitial: keyRetryInitial,
+		keyRetryMax:     keyRetryMax,
+		events:          make(chan Event, eventBuffer),
+		state:           StateDown,
+		changed:         make(chan struct{}, 1),
 	}
 }
 
@@ -289,9 +354,17 @@ func (c *Client) setStateLocked(s State, nw Network) {
 }
 
 // credential asks the source for a credential, treating a nil one as an
-// error.
+// error. An AudienceSource is asked for one for the client's audience.
 func (c *Client) credential(ctx context.Context) (Credential, error) {
-	cred, err := c.cfg.Credential.Credential(ctx)
+	var (
+		cred Credential
+		err  error
+	)
+	if as, ok := c.cfg.Credential.(core.AudienceSource); ok {
+		cred, err = as.CredentialFor(ctx, c.audience)
+	} else {
+		cred, err = c.cfg.Credential.Credential(ctx)
+	}
 	if err != nil {
 		return nil, &sourceError{err: err}
 	}
@@ -338,6 +411,9 @@ func logText(err error) string {
 // returns a different credential, Run reconnects at once; otherwise it
 // reconnects after the backoff.
 //
+// A [KeySource] doesn't follow that refetch-once rule: Run retries its 401s
+// until a deadline and stops at its first 403, as KeySource describes.
+//
 // [Client.NetworkChanged] ends the current attempt and reconnects at once
 // without ending Run.
 //
@@ -354,8 +430,9 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 	defer c.setIdle()
 	c.clearNetworkChanged() // calls made before Run have nothing to end
 	wait := c.cfg.Backoff.Initial
-	var pending Credential  // a refetched credential to try next
-	var pendingRefused bool // pending was fetched after a refusal ended an attempt
+	var pending Credential     // a refetched credential to try next
+	var pendingRefused bool    // pending was fetched after a refusal ended an attempt
+	var keyRetry keyRetryState // a KeySource's 401 deadline and retry wait
 	for {
 		c.emit(Event{State: StateConnecting})
 
@@ -382,6 +459,9 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 			return nil
 		}
 		upAt, wasUp := rep.upTime()
+		if wasUp {
+			keyRetry = keyRetryState{} // a tunnel that came up closes the deadline
+		}
 
 		switch {
 		case errors.Is(err, ErrRevoked):
@@ -401,6 +481,29 @@ func (c *Client) Run(ctx context.Context, dev Device) error {
 			c.networkChangeHandled()
 			c.log.Info("network changed; reconnecting")
 			c.emit(Event{State: StateDown, Err: fmt.Errorf("connect: reconnecting: %w", ErrNetworkChanged)})
+			continue
+		case c.key != nil && errors.Is(err, ErrCredentialRefused) && refusalStatus(err) == http.StatusForbidden:
+			// A key authorized for another VPC; a new token can't fix it.
+			err = fmt.Errorf("%w: the provider refused the Connector key with 403: %w", ErrRevoked, err)
+			c.emit(Event{State: StateRevoked, Err: err})
+			return err
+		case c.key != nil && errors.Is(err, ErrCredentialRefused) && !wasUp:
+			// Possibly a key the provider doesn't know of yet: retry with a
+			// new token until the deadline.
+			d, ok := keyRetry.next(time.Now(), c.key.Propagation(), c.keyRetryInitial, c.keyRetryMax)
+			if !ok {
+				err = fmt.Errorf("%w: the Connector key was still refused %v after the first refusal: %w", ErrRevoked, c.key.Propagation(), err)
+				c.emit(Event{State: StateRevoked, Err: err})
+				return err
+			}
+			c.log.Warn("Connector key refused; retrying with a new token", "retry_in", d)
+			c.emit(Event{State: StateDown, Err: err})
+			// The deadline paces this wait, so a network change that cuts it
+			// short must not reset or double the backoff of other failures.
+			keyWait := d
+			if !c.sleepFor(ctx, &keyWait, d) {
+				return nil
+			}
 			continue
 		case errors.Is(err, ErrCredentialRefused) && !wasUp:
 			if refetched {
@@ -574,6 +677,41 @@ func (c *Client) networkChangeHandled() {
 	}
 }
 
+// refusalStatus is the HTTP status the provider refused a credential with,
+// or zero when err doesn't carry one.
+func refusalStatus(err error) int {
+	if se, ok := errors.AsType[*masque.StatusError](err); ok {
+		return se.Code
+	}
+	return 0
+}
+
+// keyRetryState is a KeySource's deadline for 401s and the wait before the
+// next retry. Its zero value has no deadline open.
+type keyRetryState struct {
+	deadline time.Time
+	wait     time.Duration
+}
+
+// next records a 401 at now and returns how long to wait before the next
+// attempt, or false when now is at or past the deadline. The first 401
+// opens the deadline, propagation later. The wait starts at initial and
+// doubles after each 401 up to maxWait, and a wait that would end after the
+// deadline is cut short so the last attempt is made at the deadline.
+func (k *keyRetryState) next(now time.Time, propagation, initial, maxWait time.Duration) (time.Duration, bool) {
+	if k.deadline.IsZero() {
+		k.deadline = now.Add(propagation)
+		k.wait = initial
+	}
+	left := k.deadline.Sub(now)
+	if left <= 0 {
+		return 0, false
+	}
+	d := min(k.wait, left)
+	k.wait = min(k.wait*2, maxWait)
+	return d, true
+}
+
 // endedWith reports whether err is a session the provider ended with the
 // given SESSION_END reason.
 func endedWith(err error, reason uint64) bool {
@@ -638,9 +776,16 @@ func (r *reporter) Credential(ctx context.Context) (Credential, error) {
 	return r.c.credential(ctx)
 }
 
+// FinalRefusal reports whether a refusal with status ends the run even on a
+// move's new session: a KeySource's 403.
+func (r *reporter) FinalRefusal(status int) bool {
+	return r.c.key != nil && status == http.StatusForbidden
+}
+
 var (
 	_ core.Reporter          = (*reporter)(nil)
 	_ core.CredentialFetcher = (*reporter)(nil)
+	_ core.RefusalPolicy     = (*reporter)(nil)
 )
 
 // end marks the run over; later Up calls are ignored.
