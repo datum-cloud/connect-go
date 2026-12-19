@@ -155,7 +155,9 @@ Set the allowed assignment and route prefixes from trusted local configuration t
 
 When upgrading a persistent TUN interface, recreate it or remove routes installed by the previous SDK before applying the policy. The SDK preserves unmarked routes.
 
-[`ExampleClient`](example_test.go) is the compiled, complete version of this code. [examples/tunnel](examples/tunnel/main.go) is a runnable program built the same way.
+The example reads a grant, a short-lived bearer token an operator issues. A long-running client can use a Connector key instead: an Ed25519 key the platform authorizes for one VPC, from which the client signs a new token for every attempt. Pass `credential.NewConnectorKey` with the key's seed, ID and VPC as the `Credential`; [examples/README.md](examples/README.md#a-connector-key) shows how to generate and store the key.
+
+[`ExampleClient`](example_test.go) is the compiled, complete version of this code. [examples/tunnel](examples/tunnel/main.go) is a runnable program built the same way, and [examples/userspace](examples/userspace/main.go) is one that needs no TUN interface or root.
 
 What the client gives you:
 
@@ -171,7 +173,7 @@ The client moves packets through a `Device`. Pick one of two kinds:
 - **A TUN interface** (`tun.Create`, with `netconfig.ApplyWithPolicy`). The tunnel is a network interface on the host, so every program on the host, and the OS's own name resolution, reaches the VPC through the routes. Creating and configuring it needs root or `CAP_NET_ADMIN` on Linux and administrator rights on macOS. Use it for a VPN-style client that routes the whole host.
 - **A userspace network stack** (`netstack.New`). The device runs gVisor's TCP/IP stack inside your program, so it needs no TUN interface, no root and no changes to the host. Only the connections your program opens through the device use the tunnel: `DialContext` (TCP or UDP, by address or by name), `ListenTCP`, `ListenUDP`, `Ping` and `Resolver`. Other programs, and your program's ordinary sockets, are unaffected. Use it to embed the client in an application, a test or a container without privileges.
 
-A userspace device gets the network the same way a TUN interface does: apply the network of each `up` or `fallback` event to it.
+A userspace device gets the network the same way a TUN interface does: apply the network of each `up` or `fallback` event to it. [`examples/userspace`](examples/userspace/main.go) is a complete program that does this and then pings, dials and fetches a URL through the device.
 
 ```go
 dev, err := netstack.New(netstack.Options{
