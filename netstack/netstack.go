@@ -27,7 +27,8 @@
 // the device keeps its address while the client reconnects, and the
 // client gets the same address back, so open connections carry on once the
 // tunnel is up again. An Apply with a different address removes the old
-// one, which ends the connections that used it.
+// one, and connections, listeners and sockets bound to the old address
+// fail at once rather than hang.
 //
 // The device carries IPv6 only, as the tunnel does. It sends to the
 // routes of the applied network; a destination outside them is
@@ -203,8 +204,10 @@ func New(opts Options) (*Device, error) {
 //
 // Apply checks nw against Options.Policy first and changes nothing when
 // it fails. Applying the address the device already has keeps its
-// connections; a different address replaces the old one, which ends the
-// connections that used it. The routes replace the earlier ones.
+// connections; a different address replaces the old one, and aborts the
+// connections, listeners and sockets bound to the old address, so they
+// fail at once rather than wait out a timeout. The routes replace the
+// earlier ones.
 func (d *Device) Apply(nw connect.Network) error {
 	if err := d.policy.Check(nw); err != nil {
 		return fmt.Errorf("netstack: %w", err)
@@ -231,8 +234,10 @@ func (d *Device) Apply(nw connect.Network) error {
 		}
 		if old.IsValid() {
 			if err := d.stack.RemoveAddress(nicID, addr(old)); err != nil {
+				_ = d.stack.RemoveAddress(nicID, addr(nw.Address))
 				return fmt.Errorf("netstack: removing address %s: %s", old, err)
 			}
+			d.abortBoundTo(addr(old))
 		}
 	}
 	d.stack.SetRouteTable(routes)
@@ -243,6 +248,22 @@ func (d *Device) Apply(nw connect.Network) error {
 	d.nw = nw
 	d.readyOnce.Do(func() { close(d.ready) })
 	return nil
+}
+
+// abortBoundTo aborts every connection, listener and socket bound to a,
+// an address the device no longer has. Without it they would hang until
+// they time out, since the client drops packets from an address outside
+// its assignment. A TCP connection fails with a reset.
+func (d *Device) abortBoundTo(a tcpip.Address) {
+	for _, e := range d.stack.RegisteredEndpoints() {
+		ep, ok := e.(tcpip.Endpoint)
+		if !ok {
+			continue
+		}
+		if info, ok := ep.Info().(*stack.TransportEndpointInfo); ok && info.ID.LocalAddress == a {
+			e.Abort()
+		}
+	}
 }
 
 // Network returns the network last applied and true, or false before the

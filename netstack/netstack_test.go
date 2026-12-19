@@ -428,6 +428,50 @@ func TestReassignmentMovesAddress(t *testing.T) {
 	}
 }
 
+func TestReassignmentEndsConnectionsOnOldAddress(t *testing.T) {
+	pr := newPeer(t)
+	dev := newDevice(t, netstack.Options{})
+	h := start(t, pr.p, dev)
+
+	_, next := h.wait(t, 0, isState(connect.StateUp))
+	c, err := dev.DialContext(timeout(t), "tcp", netip.AddrPortFrom(workload, 7).String())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer c.Close()
+	echo(t, c, "before")
+
+	moved := netip.MustParsePrefix("2001:db8:2::/96")
+	if err := pr.p.Assign(moved); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(t, next, func(ev connect.Event) bool {
+		return ev.State == connect.StateUp && moved.Contains(ev.Network.Address)
+	})
+	// The connection fails at once; a deadline error would mean it hung.
+	if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Read(make([]byte, 16))
+	if err == nil {
+		t.Fatal("Read on a connection from the old address succeeded")
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		t.Fatalf("Read on a connection from the old address = %v, want it aborted rather than hung", err)
+	}
+
+	// A new connection uses the new address.
+	c2, err := dev.DialContext(timeout(t), "tcp", netip.AddrPortFrom(workload, 7).String())
+	if err != nil {
+		t.Fatalf("DialContext after the move: %v", err)
+	}
+	defer c2.Close()
+	echo(t, c2, "after")
+	if got := c2.LocalAddr().(*net.TCPAddr).AddrPort().Addr(); !moved.Contains(got) {
+		t.Errorf("new connection's local address %s is outside %s", got, moved)
+	}
+}
+
 func TestStoppedClientLeavesDeviceUsable(t *testing.T) {
 	p := newProvider(t, nil)
 	dev := newDevice(t, netstack.Options{})
