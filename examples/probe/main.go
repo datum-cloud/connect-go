@@ -29,7 +29,6 @@ import (
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv6"
 
-	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/examples/internal/cli"
 	"go.datum.net/connect-go/masque"
 )
@@ -63,19 +62,14 @@ func main() {
 	ok := true
 	for _, t := range transports {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second+time.Duration(*count)**interval)
-		cred, err := src.Credential(ctx)
+		// A Connector key signs a new token for each session.
+		token, err := cli.Token(ctx, src, cfg.Authority)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "probe:", err)
 			cancel()
 			os.Exit(2)
 		}
-		token, isToken := cred.(connect.BearerToken)
-		if !isToken {
-			fmt.Fprintf(os.Stderr, "probe: need a bearer token, got %T\n", cred)
-			cancel()
-			os.Exit(2)
-		}
-		replies, err := probe(ctx, cfg, t, string(token), dst, *count, *interval)
+		replies, err := probe(ctx, cfg, t, token, dst, *count, *interval)
 		cancel()
 		if err != nil {
 			fmt.Printf("%s: %v\n", t, err)

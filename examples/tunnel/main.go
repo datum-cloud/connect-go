@@ -25,11 +25,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"go.datum.net/connect-go"
@@ -66,7 +64,7 @@ func run() (exitCode int) {
 	_ = fs.Parse(os.Args[1:])
 	command := fs.Args()
 
-	policy, err := routePolicy(*allowedRoutes, *allowedAddresses)
+	policy, err := cli.RoutePolicy(*allowedRoutes, *allowedAddresses)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
 		return exitConfig
@@ -78,7 +76,7 @@ func run() (exitCode int) {
 	}
 	log := s.Logger
 	s.Masque.AssignmentPolicy = &masque.AssignmentPolicy{AllowedPrefixes: policy.AllowedAddressPrefixes}
-	client, err := connect.New(connect.Config{MASQUE: s.Masque, Credential: taggedSource{s.Credential}, Logger: log})
+	client, err := connect.New(connect.Config{MASQUE: s.Masque, Credential: cli.Tag(s.Credential), Logger: log})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
 		return exitConfig
@@ -172,7 +170,7 @@ func run() (exitCode int) {
 				}
 			case connect.StateDown:
 				if commandStarted {
-					log.Warn("tunnel down, stopping command", "err", downText(ev.Err))
+					log.Warn("tunnel down, stopping command", "err", cli.DownText(ev.Err))
 					stopTunnel()
 					return exitSetup
 				}
@@ -185,42 +183,10 @@ func run() (exitCode int) {
 					}
 					configuredNetwork = connect.Network{}
 				}
-				log.Warn("tunnel down, reconnecting", "err", downText(ev.Err))
+				log.Warn("tunnel down, reconnecting", "err", cli.DownText(ev.Err))
 			}
 		}
 	}
-}
-
-// sourceFailure marks an error from the credential source, so downText can
-// tell it apart from other reasons the tunnel went down.
-type sourceFailure struct{ err error }
-
-func (e *sourceFailure) Error() string { return e.err.Error() }
-func (e *sourceFailure) Unwrap() error { return e.err }
-
-// taggedSource wraps the configured credential source's errors in
-// sourceFailure.
-type taggedSource struct{ src connect.CredentialSource }
-
-func (t taggedSource) Credential(ctx context.Context) (connect.Credential, error) {
-	cred, err := t.src.Credential(ctx)
-	if err != nil {
-		return nil, &sourceFailure{err: err}
-	}
-	return cred, nil
-}
-
-// downText is a Down event's error as this example logs it. A Down error
-// can carry the credential source's error, whose text may hold credential
-// material, so a source failure is logged without that text.
-func downText(err error) string {
-	if err == nil {
-		return ""
-	}
-	if _, ok := errors.AsType[*sourceFailure](err); ok {
-		return "the credential source failed (error withheld from the log)"
-	}
-	return err.Error()
 }
 
 func runCommand(ctx context.Context, argv []string) int {
@@ -235,44 +201,6 @@ func runCommand(ctx context.Context, argv []string) int {
 		fmt.Fprintln(os.Stderr, "tunnel:", err)
 		return 127
 	}
-}
-
-func routePolicy(routes, addresses string) (netconfig.RoutePolicy, error) {
-	allowedAddresses, err := parsePrefixes("-allow-address", addresses)
-	if err != nil {
-		return netconfig.RoutePolicy{}, err
-	}
-	if len(allowedAddresses) == 0 {
-		return netconfig.RoutePolicy{}, errors.New("-allow-address or MASQUE_ALLOWED_ADDRESSES is required")
-	}
-	allowedRoutes, err := parsePrefixes("-allow-route", routes)
-	if err != nil {
-		return netconfig.RoutePolicy{}, err
-	}
-	policy := netconfig.RoutePolicy{AllowedAddressPrefixes: allowedAddresses}
-	for _, prefix := range allowedRoutes {
-		if prefix.Bits() == 0 {
-			policy.AllowDefaultRoute = true
-			continue
-		}
-		policy.AllowedPrefixes = append(policy.AllowedPrefixes, prefix)
-	}
-	return policy, nil
-}
-
-func parsePrefixes(flagName, list string) ([]netip.Prefix, error) {
-	if strings.TrimSpace(list) == "" {
-		return nil, nil
-	}
-	var prefixes []netip.Prefix
-	for _, value := range strings.Split(list, ",") {
-		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
-		if err != nil || !prefix.Addr().Is6() || prefix.Addr().Is4In6() || prefix != prefix.Masked() {
-			return nil, fmt.Errorf("%s: %q must be a canonical IPv6 prefix", flagName, value)
-		}
-		prefixes = append(prefixes, prefix)
-	}
-	return prefixes, nil
 }
 
 func envOr(name, def string) string {
