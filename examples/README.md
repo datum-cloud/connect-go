@@ -121,7 +121,7 @@ Pass it as `-ca` / `MASQUE_CA_FILE`. It isn't secret: it only lets the client ve
 | Code  | Meaning                                                      |
 |-------|--------------------------------------------------------------|
 | 0     | Stopped by a signal, the command after `--` succeeded (tunnel), or every check passed (userspace) |
-| 1     | The TUN or network setup failed, the tunnel dropped during a command (tunnel), or a check failed (userspace) |
+| 1     | The TUN or network setup failed, the tunnel dropped during a command (tunnel), or the tunnel did not come up within `-timeout` or a check failed (userspace) |
 | 2     | Bad flags or configuration, including both credentials or neither |
 | 3     | The provider refused the credential, even after rereading it, or refused a Connector key with 403 or past its 30-second retry |
 | 4     | Another session took over the connector                      |
