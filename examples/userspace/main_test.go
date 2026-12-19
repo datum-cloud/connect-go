@@ -163,13 +163,15 @@ func TestSessionChecksPass(t *testing.T) {
 
 // TestSessionRevokedKey checks that a key the provider refuses with 403
 // ends the example with exit code 3, as the tunnel example's table says.
+// The timeout leaves a slow host time to fall back to HTTP/2 and get the
+// 403 before the wait for the tunnel runs out.
 func TestSessionRevokedKey(t *testing.T) {
 	p := newProvider(t)
 	p.RefuseKey(http.StatusForbidden, time.Time{})
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	code := session(ctx, newClient(t, p), newDevice(t), checks{to: workload, count: 1, timeout: time.Second},
+	code := session(ctx, newClient(t, p), newDevice(t), checks{to: workload, count: 1, timeout: 10 * time.Second},
 		slog.New(slog.NewTextHandler(io.Discard, nil)), &out)
 	if code != exitRevoked {
 		t.Fatalf("session exit code = %d, want %d; output:\n%s", code, exitRevoked, out.String())
