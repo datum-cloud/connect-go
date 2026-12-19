@@ -700,9 +700,16 @@ func TestRaceGatewayBoundsAttempts(t *testing.T) {
 			return "", ctx.Err()
 		}, func(string) {})
 	}()
+	// Each attempt runs in its own goroutine, so with a 1 ms delay a busy
+	// host can report them out of order. Check which addresses started,
+	// not the order their reports arrived in.
+	first := map[netip.AddrPort]bool{}
+	for range gatewayMaxAttempts {
+		first[<-started] = true
+	}
 	for i := range gatewayMaxAttempts {
-		if a := <-started; a != addrs[i] {
-			t.Fatalf("attempt %d dialed %v, want %v", i, a, addrs[i])
+		if !first[addrs[i]] {
+			t.Fatalf("the first %d attempts dialed %v, want %v", gatewayMaxAttempts, first, addrs[:gatewayMaxAttempts])
 		}
 	}
 	select {
