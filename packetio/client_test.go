@@ -214,15 +214,15 @@ func TestStopReturnsPromptlyWhileAppNotReading(t *testing.T) {
 	h := start(t, p, dev, credential.Static(p.Token()))
 
 	up, _ := h.wait(t, 0, isState(connect.StateUp))
-	// Ask for far more replies than the device queues, and read none.
-	for seq := range 50 {
-		send(t, dev, up.Network.Address, seq)
-	}
+	// Ask for far more replies than the device queues, and read none. The
+	// replies travel as datagrams, which a busy host may drop, so keep
+	// asking until enough have arrived rather than sending one burst.
 	deadline := time.Now().Add(10 * time.Second)
-	for h.client.Stats().PacketsIn < 300 {
+	for seq := 0; h.client.Stats().PacketsIn < 300; seq++ {
 		if time.Now().After(deadline) {
 			t.Fatalf("only %d packets delivered", h.client.Stats().PacketsIn)
 		}
+		send(t, dev, up.Network.Address, seq)
 		time.Sleep(time.Millisecond)
 	}
 	if err := h.stop(t); err != nil {
