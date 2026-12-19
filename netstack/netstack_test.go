@@ -142,6 +142,12 @@ func isState(s connect.State) func(connect.Event) bool {
 	return func(ev connect.Event) bool { return ev.State == s }
 }
 
+// isUp matches an Up or a Fallback event: the tunnel forwards on either
+// path, and a slow host can miss HTTP/3's dial timeout and use HTTP/2.
+func isUp(ev connect.Event) bool {
+	return ev.State == connect.StateUp || ev.State == connect.StateFallback
+}
+
 func newDevice(t *testing.T, opts netstack.Options) *netstack.Device {
 	t.Helper()
 	dev, err := netstack.New(opts)
@@ -166,6 +172,13 @@ func newProvider(t *testing.T, handler func([]byte) [][]byte) *masquetest.Provid
 	return masquetest.New(t, masquetest.Options{Prefix: clientPrefix, Routes: vpcRoutes, Handler: handler})
 }
 
+// newProviderOpts is newProvider with the rest of opts.
+func newProviderOpts(t *testing.T, handler func([]byte) [][]byte, opts masquetest.Options) *masquetest.Provider {
+	t.Helper()
+	opts.Prefix, opts.Routes, opts.Handler = clientPrefix, vpcRoutes, handler
+	return masquetest.New(t, opts)
+}
+
 // peer is a workload in the VPC: a second netstack Device on the provider
 // side at the workload address. It serves a TCP echo on port 7 and DNS
 // on port 53, answering workloadName with its own address.
@@ -174,18 +187,23 @@ type peer struct {
 	p   *masquetest.Provider
 }
 
-// newPeer starts a provider whose VPC holds a peer, and the peer.
-func newPeer(t *testing.T) *peer {
+// newPeer starts a provider whose VPC holds a peer, and the peer. opts
+// sets the provider's other options.
+func newPeer(t *testing.T, opts ...masquetest.Options) *peer {
 	t.Helper()
+	var o masquetest.Options
+	if len(opts) > 0 {
+		o = opts[0]
+	}
 	dev := newDevice(t, netstack.Options{})
 	if err := dev.Apply(connect.Network{Address: workload, Routes: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}}); err != nil {
 		t.Fatal(err)
 	}
 	pr := &peer{dev: dev}
-	pr.p = newProvider(t, func(pkt []byte) [][]byte {
+	pr.p = newProviderOpts(t, func(pkt []byte) [][]byte {
 		_, _ = dev.Write([][]byte{pkt}, 0)
 		return nil
-	})
+	}, o)
 
 	// Send what the peer's stack sends to the client of the open session.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -291,7 +309,7 @@ func TestPingThroughSession(t *testing.T) {
 	dev := newDevice(t, netstack.Options{})
 	h := start(t, p, dev)
 
-	up, _ := h.wait(t, 0, isState(connect.StateUp))
+	up, _ := h.wait(t, 0, isUp)
 	if !clientPrefix.Contains(up.Network.Address) {
 		t.Fatalf("assigned address %s is outside %s", up.Network.Address, clientPrefix)
 	}
@@ -321,6 +339,20 @@ func TestTCPThroughSession(t *testing.T) {
 	if got := c.LocalAddr().(*net.TCPAddr).AddrPort().Addr(); !clientPrefix.Contains(got) {
 		t.Errorf("local address %s is outside the assignment %s", got, clientPrefix)
 	}
+}
+
+func TestTCPThroughSessionOverHTTP2(t *testing.T) {
+	pr := newPeer(t, masquetest.Options{DisableHTTP3: true})
+	dev := newDevice(t, netstack.Options{})
+	h := start(t, pr.p, dev)
+
+	h.wait(t, 0, isState(connect.StateFallback))
+	c, err := dev.DialContext(timeout(t), "tcp", netip.AddrPortFrom(workload, 7).String())
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer c.Close()
+	echo(t, c, "hello over HTTP/2")
 }
 
 func TestDialByNameThroughSession(t *testing.T) {
@@ -389,7 +421,7 @@ func TestConnectionSurvivesReconnect(t *testing.T) {
 	dev := newDevice(t, netstack.Options{})
 	h := start(t, pr.p, dev)
 
-	up, next := h.wait(t, 0, isState(connect.StateUp))
+	up, next := h.wait(t, 0, isUp)
 	c, err := dev.DialContext(timeout(t), "tcp", netip.AddrPortFrom(workload, 7).String())
 	if err != nil {
 		t.Fatalf("DialContext: %v", err)
@@ -399,7 +431,7 @@ func TestConnectionSurvivesReconnect(t *testing.T) {
 
 	pr.p.EndSession()
 	_, next = h.wait(t, next, isState(connect.StateDown))
-	again, _ := h.wait(t, next, isState(connect.StateUp))
+	again, _ := h.wait(t, next, isUp)
 	if again.Network.Address != up.Network.Address {
 		t.Fatalf("reconnected with %s, want the same address %s", again.Network.Address, up.Network.Address)
 	}
@@ -411,13 +443,13 @@ func TestReassignmentMovesAddress(t *testing.T) {
 	dev := newDevice(t, netstack.Options{})
 	h := start(t, p, dev)
 
-	up, next := h.wait(t, 0, isState(connect.StateUp))
+	up, next := h.wait(t, 0, isUp)
 	moved := netip.MustParsePrefix("2001:db8:2::/96")
 	if err := p.Assign(moved); err != nil {
 		t.Fatal(err)
 	}
 	h.wait(t, next, func(ev connect.Event) bool {
-		return ev.State == connect.StateUp && moved.Contains(ev.Network.Address)
+		return isUp(ev) && moved.Contains(ev.Network.Address)
 	})
 	nw, ok := dev.Network()
 	if !ok || !moved.Contains(nw.Address) || nw.Address == up.Network.Address {
@@ -433,7 +465,7 @@ func TestReassignmentEndsConnectionsOnOldAddress(t *testing.T) {
 	dev := newDevice(t, netstack.Options{})
 	h := start(t, pr.p, dev)
 
-	_, next := h.wait(t, 0, isState(connect.StateUp))
+	_, next := h.wait(t, 0, isUp)
 	c, err := dev.DialContext(timeout(t), "tcp", netip.AddrPortFrom(workload, 7).String())
 	if err != nil {
 		t.Fatalf("DialContext: %v", err)
@@ -446,7 +478,7 @@ func TestReassignmentEndsConnectionsOnOldAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.wait(t, next, func(ev connect.Event) bool {
-		return ev.State == connect.StateUp && moved.Contains(ev.Network.Address)
+		return isUp(ev) && moved.Contains(ev.Network.Address)
 	})
 	// The connection fails at once; a deadline error would mean it hung.
 	if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -476,7 +508,7 @@ func TestStoppedClientLeavesDeviceUsable(t *testing.T) {
 	p := newProvider(t, nil)
 	dev := newDevice(t, netstack.Options{})
 	first := start(t, p, dev)
-	first.wait(t, 0, isState(connect.StateUp))
+	first.wait(t, 0, isUp)
 	if _, err := dev.Ping(timeout(t), workload); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
@@ -486,7 +518,7 @@ func TestStoppedClientLeavesDeviceUsable(t *testing.T) {
 	}
 
 	second := start(t, p, dev)
-	second.wait(t, 0, isState(connect.StateUp))
+	second.wait(t, 0, isUp)
 	if _, err := dev.Ping(timeout(t), workload); err != nil {
 		t.Fatalf("Ping with the second client: %v", err)
 	}
