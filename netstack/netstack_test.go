@@ -358,8 +358,10 @@ func TestTCPThroughSessionOverHTTP2(t *testing.T) {
 func TestDialByNameThroughSession(t *testing.T) {
 	pr := newPeer(t)
 	dev := newDevice(t, netstack.Options{DNSServers: []netip.Addr{workload}})
-	start(t, pr.p, dev)
+	h := start(t, pr.p, dev)
 
+	// A DNS lookup sends immediately. Wait for the session before it sends.
+	h.wait(t, 0, isUp)
 	ctx := timeout(t)
 	addrs, err := dev.Resolver().LookupNetIP(ctx, "ip6", workloadName)
 	if err != nil {

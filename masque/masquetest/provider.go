@@ -837,19 +837,26 @@ func (p *Provider) serveH2(w http.ResponseWriter, r *http.Request) {
 func listen(disableUDP bool) (net.Listener, net.PacketConn, error) {
 	var lastErr error
 	for range 20 {
-		tcp, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return nil, nil, err
-		}
 		if disableUDP {
+			tcp, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				return nil, nil, err
+			}
 			return tcp, nil, nil
 		}
-		port := tcp.Addr().(*net.TCPAddr).Port
-		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+		// Pick the port through UDP. Windows reserves port ranges per
+		// protocol, so a port free for TCP is not necessarily free for UDP.
+		udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		port := udp.LocalAddr().(*net.UDPAddr).Port
+		tcp, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
 			return tcp, udp, nil
 		}
-		_ = tcp.Close()
+		_ = udp.Close()
 		lastErr = err
 	}
 	return nil, nil, fmt.Errorf("no port free for both TCP and UDP: %w", lastErr)

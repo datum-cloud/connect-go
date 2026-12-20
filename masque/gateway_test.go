@@ -154,21 +154,23 @@ func newFakeGateway(t *testing.T, cert tls.Certificate, v6, v4 mode) *fakeGatewa
 			if fam.m == closed {
 				continue
 			}
-			tcp, err := net.Listen("tcp", netip.AddrPortFrom(fam.addr, uint16(port)).String())
-			if err != nil {
-				lastErr, ok = err, false
-				break
-			}
-			closers = append(closers, func() { _ = tcp.Close() })
-			if port == 0 {
-				port = tcp.Addr().(*net.TCPAddr).Port
-			}
+			// Pick a new port through UDP. Windows reserves port ranges per
+			// protocol, so a port free for TCP is not necessarily free for UDP.
 			udp, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(fam.addr, uint16(port))))
 			if err != nil {
 				lastErr, ok = err, false
 				break
 			}
 			closers = append(closers, func() { _ = udp.Close() })
+			if port == 0 {
+				port = udp.LocalAddr().(*net.UDPAddr).Port
+			}
+			tcp, err := net.Listen("tcp", netip.AddrPortFrom(fam.addr, uint16(port)).String())
+			if err != nil {
+				lastErr, ok = err, false
+				break
+			}
+			closers = append(closers, func() { _ = tcp.Close() })
 			if fam.m == blackHole {
 				go g.swallow(tcp, fam.addr)
 				continue // the UDP socket takes datagrams and never reads them
