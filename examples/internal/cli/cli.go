@@ -24,16 +24,18 @@ import (
 
 // Flags are the shared settings.
 type Flags struct {
-	Endpoint       string
-	Authority      string
-	ServerName     string
-	CAFile         string
-	VPC            string
-	CredentialFile string
-	CredentialEnv  string
-	HTTP           string
-	H3Retry        string
-	LogLevel       string
+	Endpoint         string
+	Authority        string
+	ServerName       string
+	CAFile           string
+	VPC              string
+	CredentialFile   string
+	CredentialEnv    string
+	ConnectorKeyFile string
+	ConnectorKeyID   string
+	HTTP             string
+	H3Retry          string
+	LogLevel         string
 }
 
 // Settings is what the flags build: the MASQUE config, the credential
@@ -56,11 +58,15 @@ func (f *Flags) Register(fs *flag.FlagSet) {
 	fs.StringVar(&f.CAFile, "ca", env("MASQUE_CA_FILE", ""),
 		"PEM file of the CA that signs the provider's certificate; default the system roots ($MASQUE_CA_FILE)")
 	fs.StringVar(&f.VPC, "vpc", env("MASQUE_VPC", ""),
-		"Galactic-VPC selector, namespace/name; default the grant JSON's vpc ($MASQUE_VPC)")
+		"Galactic-VPC selector, namespace/name; default the grant JSON's vpc, required with a Connector key ($MASQUE_VPC)")
 	fs.StringVar(&f.CredentialFile, "credential-file", env("MASQUE_CREDENTIAL_FILE", ""),
 		"file holding the credential or the grant JSON, reread on every connect ($MASQUE_CREDENTIAL_FILE)")
 	fs.StringVar(&f.CredentialEnv, "credential-env", "MASQUE_CREDENTIAL",
 		"environment variable holding the credential or the grant JSON, when no file is given")
+	fs.StringVar(&f.ConnectorKeyFile, "connector-key-file", env("MASQUE_CONNECTOR_KEY_FILE", ""),
+		"file holding a Connector key's Ed25519 seed, as 64 hex digits or a PKCS #8 PEM private key; use in place of a grant, with -vpc ($MASQUE_CONNECTOR_KEY_FILE)")
+	fs.StringVar(&f.ConnectorKeyID, "connector-key-id", env("MASQUE_CONNECTOR_KEY_ID", ""),
+		"the Connector key's ID, the lowercase hex of its public key, checked against the seed; default derived from the seed ($MASQUE_CONNECTOR_KEY_ID)")
 	fs.StringVar(&f.HTTP, "http", env("MASQUE_HTTP", "auto"),
 		"the HTTP version: auto, h3 or h2 ($MASQUE_HTTP)")
 	fs.StringVar(&f.H3Retry, "h3-retry", env("MASQUE_H3_RETRY", ""),
@@ -110,24 +116,9 @@ func (f *Flags) Settings() (Settings, error) {
 		}
 	}
 
-	var src grantSource = masque.GrantEnv(f.CredentialEnv)
-	if f.CredentialFile != "" {
-		src = masque.GrantFile(f.CredentialFile)
-	}
-
-	// The grant names its VPC, so -vpc is needed only to override it or
-	// when the credential is bare.
-	vpc := f.VPC
-	if vpc == "" {
-		g, err := src.Grant()
-		if err != nil {
-			return Settings{}, err
-		}
-		if g.VPC == "" {
-			return Settings{}, errors.New("no VPC: set -vpc ($MASQUE_VPC), or use the grant JSON as the credential")
-		}
-		vpc = g.VPC
-		logger.Debug("VPC taken from the grant", "vpc", vpc)
+	src, vpc, err := f.credential(logger)
+	if err != nil {
+		return Settings{}, err
 	}
 
 	return Settings{

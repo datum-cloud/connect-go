@@ -189,6 +189,16 @@ tasks:
     cmds:
       - go run ./examples/probe {{.CLI_ARGS}}
 
+  example:userspace:
+    desc: >-
+      Reach the gVPC through a userspace network stack, without a TUN or
+      privileges: ping MASQUE_PROBE_TO, dial MASQUE_DIAL, GET MASQUE_URL
+      (or pass -to, -dial and -url after --)
+    env: *example-env
+    preconditions: *example-preconditions
+    cmds:
+      - go run ./examples/userspace {{.CLI_ARGS}}
+
   example:tunnel:
     desc: >-
       Join the gVPC through a TUN interface (Linux, asks for sudo). Anything
