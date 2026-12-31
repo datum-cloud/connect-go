@@ -102,6 +102,36 @@ func TestSessionEndReason2(t *testing.T) {
 	}
 }
 
+// TestCredentialRefusedAfterUpReconnectsAfterTheBackoff covers the client's
+// half of SESSION-12 and MASQUE-10: a driver whose move was refused the
+// credential after the old session ended reports down with CredentialRefused,
+// and the client reconnects after the backoff with the credential the source
+// then returns.
+func TestCredentialRefusedAfterUpReconnectsAfterTheBackoff(t *testing.T) {
+	const backoff = 400 * time.Millisecond
+	refusedAfterUp := func(_ context.Context, _ Credential, r core.Reporter) error {
+		r.Up(testNetwork, Path{Transport: "h2", Fallback: true})
+		return errors.Join(ErrCredentialRefused, errors.New("moving back to HTTP/3: provider answered 401"))
+	}
+	d := &fakeDriver{steps: []step{refusedAfterUp, upAndWait(Path{Transport: "h3"})}}
+	c := slowClient(t, d, &seqSource{creds: []Credential{BearerToken("old"), BearerToken("new")}}, backoff)
+	run(t.Context(), c)
+
+	waitState(t, c, StateFallback)
+	down := waitState(t, c, StateDown)
+	downAt := time.Now()
+	if !errors.Is(down.Err, ErrCredentialRefused) {
+		t.Errorf("down error = %v, want CredentialRefused", down.Err)
+	}
+	waitState(t, c, StateUp)
+	if waited := time.Since(downAt); waited < backoff*3/4 {
+		t.Errorf("reconnected after %v, want it to wait out the %v backoff", waited, backoff)
+	}
+	if got := d.usedCreds(); len(got) != 2 || got[1] != BearerToken("new") {
+		t.Errorf("driver saw %v, want the second attempt to use the source's next credential", got)
+	}
+}
+
 // A session ended because its credential was retired, whose new credential is
 // refused too, is under the refusal rules again: the same credential after a
 // refusal revokes.
