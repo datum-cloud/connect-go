@@ -1,11 +1,11 @@
 # Conformance
 
-connect-go targets the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/contract.md)
-at revision `fd0f1a881185d70bc88a97dd8229fdc21107d3a4`, contract version 0.3. The
-contract and its [MASQUE transport](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/transports/masque.md) prove
+connect-go targets the [Datum Connect SDK contract](https://github.com/datum-cloud/enhancements/blob/0d46726606d85de088f2b71427ae3f23e859fa3d/enhancements/networking/connectors/sdks/contract.md)
+at revision `0d46726606d85de088f2b71427ae3f23e859fa3d`, contract version 0.3. The
+contract and its [MASQUE transport](https://github.com/datum-cloud/enhancements/blob/0d46726606d85de088f2b71427ae3f23e859fa3d/enhancements/networking/connectors/sdks/transports/masque.md) prove
 conformance with the scenarios in their Conformance sections:
-[the contract's](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/contract.md#conformance) Core, Credentials, Session
-and Devices scenarios, and [the MASQUE transport's](https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/transports/masque.md#conformance).
+[the contract's](https://github.com/datum-cloud/enhancements/blob/0d46726606d85de088f2b71427ae3f23e859fa3d/enhancements/networking/connectors/sdks/contract.md#conformance) Core, Credentials, Session
+and Devices scenarios, and [the MASQUE transport's](https://github.com/datum-cloud/enhancements/blob/0d46726606d85de088f2b71427ae3f23e859fa3d/enhancements/networking/connectors/sdks/transports/masque.md#conformance).
 The tables below map each scenario to the connect-go tests that prove it.
 
 - **Covered** means the listed tests prove the scenario.
@@ -139,8 +139,9 @@ Conformance section allows.
 | SESSION-09 | A session ended with reason 3 outside a move reports `down` and reconnects with backoff | Covered | `connect.TestSessionEndReasons`, `masque.TestSessionEndWithoutReplacementReconnects` |
 | SESSION-10 | During a move, the old session ending with reason 0, with no `SESSION_END`, or with a reset doesn't reconnect when the move completes within 5 seconds | Covered | `masque.TestOldSessionEndDuringSuccessfulMoveKeepsTheTunnel` |
 | SESSION-11 | During a move, the old session ending with reason 2 abandons the move and acts as reason 2 | Covered | `masque.TestOldSessionReason2AbandonsTheMove` |
-| SESSION-12 | A move whose new session is refused with a contract version, a 404, or no IPv6 prefix keeps the old session and the run, and a move whose new session refuses the credential closes both sessions, reports `down` with `CredentialRefused` and reconnects after the backoff | Pending [#71](https://github.com/datum-cloud/connect-go/issues/71) | `masque.TestRefusedMoveKeepsTheOldSession`, `masque.TestMoveBackRefusedAfterHTTP2EndedEndsRun` |
+| SESSION-12 | A move whose new session is refused with a contract version, a 404, a 401, or a 403 of any source but a Connector key, or assigns no IPv6 prefix, or whose source fails to supply a credential, keeps the old session and the run without a reconnect. A move whose new session refuses the credential after the old session ended reports `down` with `CredentialRefused` and reconnects after the backoff | Covered | `masque.TestRefusedMoveKeepsTheOldSession`, `masque.TestRefusedCredentialOnTheNewSessionKeepsTheOldSession`, `masque.TestMoveBackWithoutAcceptedCredentialDoublesTheWait`, `masque.TestMoveBackWithoutCredentialKeepsHTTP2`, `masque.TestMoveBackRefusedAfterHTTP2EndedEndsRun`, `connect.TestCredentialRefusedAfterUpReconnectsAfterTheBackoff`, `masque.TestConnectorKey403OnAMoveRevokesEndToEnd` |
 | SESSION-13 | During a move, the new session ending with reason 2 before the move completes closes the old session and acts as reason 2 | Covered | `masque.TestNewSessionReason2BeforeTheMoveCompletes` |
+| SESSION-14 | Every move asks the credential source for a credential, and its new session carries the one the source returns then, not the attempt's | Covered | `masque.TestMoveBackFetchesFreshCredential`, `masque.TestMoveBackRefusedCredentialKeepsHTTP2` |
 
 ## Devices
 
@@ -161,9 +162,9 @@ Conformance section allows.
 | MASQUE-05 | HTTP/3 unanswered or refused with 503 falls back to HTTP/2 and reports `fallback` | Covered | `masque.TestFallbackToHTTP2` |
 | MASQUE-06 | A reconnect while HTTP/3 is being skipped goes straight to HTTP/2, also when `h3Retry` is 0, and a network change ends the skip | Covered | `masque.TestReconnectSkipsHTTP3WhileItBacksOff`, `masque.TestSkipWhenMovingBackIsOff` |
 | MASQUE-07 | A tunnel on HTTP/2 moves back to HTTP/3 without a reconnect, and keeps its network when the provider assigns the same one | Covered | `masque.TestMovesBackToHTTP3WithoutReconnect`, `masque.TestProviderSeesMoveBackToHTTP3` |
-| MASQUE-08 | A failed move back keeps HTTP/2 and doubles the wait before the next try, and a completed move resets it to `h3Retry` | Pending [#71](https://github.com/datum-cloud/connect-go/issues/71) | `masque.TestFailedMoveKeepsHTTP2AndBacksOff`, `masque.TestH3RetryWaitCapAndReset` |
+| MASQUE-08 | A failed move back keeps HTTP/2 and doubles the wait before the next try, and a completed move resets it to `h3Retry`. A move back refused with 503 and a `Retry-After` tries again after that delay, or after the longest wait if that is shorter, and leaves the wait as it was | Covered | `masque.TestFailedMoveKeepsHTTP2AndBacksOff`, `masque.TestH3RetryWaitCapAndReset`, `masque.TestMoveBackRefusedCredentialKeepsHTTP2`, `masque.TestMoveBackRetryAfterSchedulesRetry`, `masque.TestMoveBackRetryAfterIsCapped` |
 | MASQUE-09 | No move back when `http` is `h3` or `h2`, or `h3Retry` is 0 | Covered | `masque.TestNoMoveBackWhenForcedOrDisabled`, `masque.TestH3RetryValidation` |
-| MASQUE-10 | A move back that refuses the credential closes both sessions and reconnects after the backoff with the credential the source then returns | Pending [#71](https://github.com/datum-cloud/connect-go/issues/71) | `masque.TestMoveBackRefusedAfterHTTP2EndedEndsRun`, `connect.TestRefusedCredentialIsRefetchedOnce` |
+| MASQUE-10 | A move back whose credential is refused, or whose source fails to supply one, while HTTP/2 is up keeps HTTP/2 and the run and doubles the wait. One refused after HTTP/2 ended reconnects after the backoff with the credential the source then returns | Covered | `masque.TestRefusedCredentialOnTheNewSessionKeepsTheOldSession`, `masque.TestMoveBackWithoutAcceptedCredentialDoublesTheWait`, `masque.TestMoveBackWithoutCredentialKeepsHTTP2`, `masque.TestMoveBackRefusedAfterHTTP2EndedEndsRun`, `connect.TestCredentialRefusedAfterUpReconnectsAfterTheBackoff` |
 | MASQUE-11 | The provider ending HTTP/2 with reason 3 during a successful move loses no tunnel | Covered | `masque.TestProviderEndsHTTP2DuringSuccessfulMove` |
 | MASQUE-12 | The provider ending HTTP/2 when the move fails leads to a reconnect with backoff | Covered | `masque.TestProviderEndsHTTP2AndMoveFails`, `masque.TestHTTP2EndsDuringMoveBackDial` |
 | MASQUE-13 | The provider ending the session without a `SESSION_END`, over HTTP/3 or HTTP/2, leads to a reconnect with backoff | Covered | `masque.TestReconnectsAfterProviderEndsSession`, `masque.TestSessionEndWithoutReplacementReconnects` |

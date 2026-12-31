@@ -227,10 +227,10 @@ func TestRefusedMoveKeepsTheOldSession(t *testing.T) {
 }
 
 // TestRefusedCredentialOnTheNewSessionKeepsTheOldSession covers the
-// credential half of SESSION-12 as connect-go#70 changes it: while the old
-// session is up, a new session whose credential is refused only fails the
-// move. TestMoveBackRefusedAfterHTTP2EndedEndsRun covers the old session
-// having ended first.
+// credential half of SESSION-12: while the old session is up, a new session
+// whose credential is refused only fails the move.
+// TestMoveBackRefusedAfterHTTP2EndedEndsRun covers the old session having
+// ended first.
 func TestRefusedCredentialOnTheNewSessionKeepsTheOldSession(t *testing.T) {
 	m, done := startMove(t, time.Second, func(*moveSteps) func(HTTP) (Session, error) {
 		return returns(nil, &StatusError{HTTP: HTTPH3, Code: http.StatusForbidden})

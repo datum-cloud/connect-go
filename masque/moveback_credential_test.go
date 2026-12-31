@@ -215,6 +215,9 @@ func TestMoveBackRefusedCredentialKeepsHTTP2(t *testing.T) {
 	if p := src.waitUp(t); p.Transport != "h3" {
 		t.Fatalf("Up = %+v, want h3", p)
 	}
+	if w := d.nextH3Wait(); w != 5*time.Millisecond {
+		t.Errorf("retry wait = %v after the completed move, want 5ms, reset to H3Retry (MASQUE-08)", w)
+	}
 	if got := moveBackTokens(td); !slices.Equal(got, []string{"m1", "m2"}) {
 		t.Errorf("move-back tokens = %q, want [m1 m2], one fetch per attempt", got)
 	}
@@ -329,4 +332,97 @@ func TestMoveBackRetryAfterSchedulesRetry(t *testing.T) {
 	if gap := mb[1].at.Sub(mb[0].at); gap < after-50*time.Millisecond {
 		t.Errorf("second move back came %v after the 503, want about %v, its Retry-After", gap, after)
 	}
+}
+
+// A move back without an accepted credential, refused with a 401 or a 403 or
+// not supplied by the source, keeps the HTTP/2 session and the run
+// (SESSION-12) and doubles the wait before the next one (MASQUE-10).
+func TestMoveBackWithoutAcceptedCredentialDoublesTheWait(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		code int // the first move back's refusal, or 0 when the source fails
+	}{
+		{"401", http.StatusUnauthorized},
+		{"403", http.StatusForbidden},
+		{"no credential", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h2 := newFakeSession(HTTPH2)
+			var d *driver
+			waitAtRetry, release := make(chan time.Duration, 1), make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			td := &tokenDialer{answer: func(n int, h HTTP, token string) (Session, error) {
+				switch {
+				case n == 1:
+					return nil, errUDPBlocked
+				case h == HTTPH2:
+					return h2, nil
+				case token == "m1":
+					return nil, &StatusError{HTTP: h, Code: tt.code}
+				default:
+					waitAtRetry <- d.nextH3Wait()
+					<-release
+					return nil, errUDPBlocked
+				}
+			}}
+			src := newCredRecorder(func(n int) (connect.Credential, error) {
+				if n == 1 && tt.code == 0 {
+					return nil, errors.New("no credential")
+				}
+				return connect.BearerToken(fmt.Sprintf("m%d", n)), nil
+			})
+			d = newTokenDriver(t, Config{H3Retry: 5 * time.Millisecond}, td)
+			dev := newFakeDevice()
+			done := runDriver(t.Context(), d, dev, src)
+			src.waitUp(t)
+
+			select {
+			case w := <-waitAtRetry:
+				if w != 10*time.Millisecond {
+					t.Errorf("retry wait = %v after one failure, want 10ms, doubled once", w)
+				}
+			case err := <-done:
+				t.Fatalf("Run returned %v after the failed move back, want it to stay on HTTP/2", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("no second move back")
+			}
+			if h2.closed() {
+				t.Error("the failed move back closed the HTTP/2 session")
+			}
+			dev.send(packet("fd00:0:1::1", 9))
+			if got := h2.sent(t); got[40] != 9 {
+				t.Errorf("HTTP/2 session got %v", got)
+			}
+			notDone(t, done)
+		})
+	}
+}
+
+// A Retry-After longer than the longest wait between moves back, 15 minutes
+// here, is cut to it (MASQUE-08).
+func TestMoveBackRetryAfterIsCapped(t *testing.T) {
+	h2 := newFakeSession(HTTPH2)
+	td := &tokenDialer{answer: func(n int, h HTTP, _ string) (Session, error) {
+		switch {
+		case n == 1:
+			return nil, errUDPBlocked
+		case h == HTTPH2:
+			return h2, nil
+		default:
+			return nil, &StatusError{HTTP: h, Code: http.StatusServiceUnavailable, retryAfter: time.Hour}
+		}
+	}}
+	src := newCredRecorder(func(int) (connect.Credential, error) { return connect.BearerToken("t"), nil })
+	d := newTokenDriver(t, Config{H3Retry: 5 * time.Millisecond}, td)
+	done := runDriver(t.Context(), d, newFakeDevice(), src)
+	src.waitUp(t)
+
+	waitFor(t, "the refusal in the log", func() bool { return strings.Contains(src.logs.String(), "refused until later") })
+	if logs := src.logs.String(); !strings.Contains(logs, "retry_in=15m0s") {
+		t.Errorf("logs don't show a wait of 15m0s for a Retry-After of an hour:\n%s", logs)
+	}
+	if w := d.nextH3Wait(); w != 5*time.Millisecond {
+		t.Errorf("retry wait = %v after a 503 with Retry-After, want 5ms, unchanged", w)
+	}
+	notDone(t, done)
 }

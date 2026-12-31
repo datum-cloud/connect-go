@@ -35,6 +35,6 @@
 // contract] and [the MASQUE transport]. While the contract is below version
 // 1, each minor version is incompatible with the others.
 //
-// [the pinned contract]: https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/contract.md
-// [the MASQUE transport]: https://github.com/datum-cloud/enhancements/blob/fd0f1a881185d70bc88a97dd8229fdc21107d3a4/enhancements/networking/connectors/sdks/transports/masque.md
+// [the pinned contract]: https://github.com/datum-cloud/enhancements/blob/0d46726606d85de088f2b71427ae3f23e859fa3d/enhancements/networking/connectors/sdks/contract.md
+// [the MASQUE transport]: https://github.com/datum-cloud/enhancements/blob/0d46726606d85de088f2b71427ae3f23e859fa3d/enhancements/networking/connectors/sdks/transports/masque.md
 package connect
